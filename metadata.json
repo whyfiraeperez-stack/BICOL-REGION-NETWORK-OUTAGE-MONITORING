@@ -1,0 +1,6 @@
+{
+  "name": "Bicol Network Monitoring | NOC Operations Console",
+  "description": "Regional network outage monitoring, fault summary reporting (BB, OLT, LCP, NAP), provincial monthly running/completed matrix, and SLA compliance analytics for Bicol.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
