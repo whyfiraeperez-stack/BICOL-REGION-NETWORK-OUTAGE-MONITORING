@@ -5,11 +5,17 @@ import { exportObjectsToCsv } from '../utils/outageParser';
 
 interface FaultSummaryReportProps {
   faultSummary: FaultSummaryData;
+  scopeMode: 'running_only' | 'all_in_period';
+  onScopeModeChange: (mode: 'running_only' | 'all_in_period') => void;
+  activeTimeframeText: string;
   onSelectTicket: (record: OutageRecord) => void;
 }
 
 export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
   faultSummary,
+  scopeMode,
+  onScopeModeChange,
+  activeTimeframeText,
   onSelectTicket,
 }) => {
   const [layoutMode, setLayoutMode] = useState<'four-col' | 'two-col'>('four-col');
@@ -17,26 +23,26 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
 
   const handleCopyHandover = () => {
     const lines: string[] = [
-      `BICOL NETWORK FAULT SUMMARY REPORT (as of ${faultSummary.reportTimestamp})`,
+      `BICOL NETWORK FAULT SUMMARY REPORT (${activeTimeframeText} · Synced ${faultSummary.reportTimestamp})`,
       `==================================================================`,
-      `[BB SUMMARY - 8H SLA] UP: ${faultSummary.bb.totalRow.up} | DOWN: ${faultSummary.bb.activeTickets.length} (${faultSummary.bb.totalRow.down} Direct TXBB) | TOTAL: ${faultSummary.bb.totalRow.total} | RESTORED: ${faultSummary.bb.totalRow.pctValue}`,
+      `[BB SUMMARY - 8H SLA] UP: ${faultSummary.bb.totalRow.up} | DOWN: ${faultSummary.bb.activeTickets.length} | TOTAL: ${faultSummary.bb.totalRow.total} | RESTORED: ${faultSummary.bb.totalRow.pctValue}`,
       `[OLT SUMMARY - 12H SLA] UP: ${faultSummary.olt.totalRow.up} | DOWN: ${faultSummary.olt.totalRow.down} | TOTAL: ${faultSummary.olt.totalRow.total} | RESTORED: ${faultSummary.olt.totalRow.pctValue}`,
       `[LCP SUMMARY - 24H SLA] UP: ${faultSummary.lcp.totalRow.up} | DOWN: ${faultSummary.lcp.totalRow.down} | TOTAL: ${faultSummary.lcp.totalRow.total} | % DOWN: ${faultSummary.lcp.totalRow.pctValue}`,
       `[NAP SUMMARY - 24H SLA] UP: ${faultSummary.nap.totalRow.up} | DOWN: ${faultSummary.nap.totalRow.down} | TOTAL: ${faultSummary.nap.totalRow.total} | % DOWN: ${faultSummary.nap.totalRow.pctValue}`,
       ``,
-      `ACTIVE BB TICKETS (${faultSummary.bb.activeTickets.length}):`,
+      `BB TICKETS (${faultSummary.bb.activeTickets.length}):`,
       ...faultSummary.bb.activeTickets.map(
-        (t) => `  - ${t.ticket} | ${t.province} | ${t.impactType} | ${t.affectedNodes} | Down: ${t.downtime}`
+        (t) => `  - ${t.ticket} | ${t.status} | ${t.province} | ${t.impactType} | ${t.affectedNodes} | Down: ${t.downtime}`
       ),
       ``,
-      `ACTIVE OLT TICKETS (${faultSummary.olt.activeTickets.length}):`,
+      `OLT TICKETS (${faultSummary.olt.activeTickets.length}):`,
       ...faultSummary.olt.activeTickets.map(
-        (t) => `  - ${t.ticket} | ${t.province} | ${t.impactType} | ${t.affectedNodes} | Down: ${t.downtime}`
+        (t) => `  - ${t.ticket} | ${t.status} | ${t.province} | ${t.impactType} | ${t.affectedNodes} | Down: ${t.downtime}`
       ),
       ``,
-      `ACTIVE LCP TICKETS (${faultSummary.lcp.activeTickets.length}):`,
+      `LCP TICKETS (${faultSummary.lcp.activeTickets.length}):`,
       ...faultSummary.lcp.activeTickets.map(
-        (t) => `  - ${t.ticket} | ${t.province} | ${t.impactType} | ${t.affectedNodes} (${t.oltPort}) | Down: ${t.downtime}`
+        (t) => `  - ${t.ticket} | ${t.status} | ${t.province} | ${t.impactType} | ${t.affectedNodes} (${t.oltPort}) | Down: ${t.downtime}`
       ),
     ];
 
@@ -53,17 +59,19 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
       ...faultSummary.nap.activeTickets,
     ].map((r) => ({
       Category: r.type,
+      Status: r.status,
       'Province / Type': r.province,
       Ticket: r.ticket,
       'Impact Type': r.impactType,
       'Nodes / Links': r.affectedNodes,
       'OLT Port': r.oltPort,
       Downtime: r.downtime,
+      'Date Restored': r.dateRestored,
       'Ageing Hours': r.ageingHoursNum !== null ? r.ageingHoursNum.toFixed(2) : '',
       'SLA Target': `${r.slaTargetHours} hrs`,
       'SLA Status': r.slaCompliance === 'WITHIN_SLA' ? 'Within SLA' : 'Breached SLA',
     }));
-    exportObjectsToCsv(allActive, 'bicol-network-fault-summary-active.csv');
+    exportObjectsToCsv(allActive, 'bicol-network-fault-summary-tickets.csv');
   };
 
   const renderFacilityMatrix = (
@@ -89,7 +97,9 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
             <tr className="border-b border-[#1c2e3e] bg-[#09131d] text-[#8da2b5]">
               <th className="py-1.5 px-2.5 font-semibold">Domain / Province</th>
               <th className="py-1.5 px-2 font-semibold text-right">UP</th>
-              <th className="py-1.5 px-2 font-semibold text-right">DOWN</th>
+              <th className="py-1.5 px-2 font-semibold text-right">
+                {scopeMode === 'running_only' ? 'DOWN' : 'FAULTS'}
+              </th>
               <th className="py-1.5 px-2 font-semibold text-right">TOTAL</th>
               <th className="py-1.5 px-2.5 font-semibold text-right">{pctColHeader}</th>
             </tr>
@@ -146,14 +156,14 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
   return (
     <section className="border border-[#1a2c3b] bg-[#0b1620] rounded-lg p-5">
       {/* Header Bar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 mb-5 border-b border-[#182937]">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 pb-4 mb-5 border-b border-[#182937]">
         <div>
-          <div className="flex items-center gap-2 text-xs text-[#7f97aa] mb-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[#7f97aa] mb-1">
             <span>Ravenous Communication Inc.</span>
             <span aria-hidden="true">·</span>
-            <span>Bicol Regional Operations</span>
+            <span className="text-cyan-300 font-medium">Filter Window: {activeTimeframeText}</span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums">Snapshot: {faultSummary.reportTimestamp}</span>
+            <span className="font-mono tabular-nums">Synced: {faultSummary.reportTimestamp}</span>
           </div>
           <h2 className="text-lg font-display font-bold text-white tracking-tight">
             Network Fault Summary Report (BB · OLT · LCP · NAP)
@@ -161,6 +171,32 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Running Only vs All in Selected Period Toggle */}
+          <div className="flex items-center bg-[#071018] p-1 rounded-md border border-[#1a2c3b]">
+            <button
+              type="button"
+              onClick={() => onScopeModeChange('running_only')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                scopeMode === 'running_only'
+                  ? 'bg-[#172a3a] text-amber-300'
+                  : 'text-[#7f97aa] hover:text-white'
+              }`}
+            >
+              Running Faults Only
+            </button>
+            <button
+              type="button"
+              onClick={() => onScopeModeChange('all_in_period')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                scopeMode === 'all_in_period'
+                  ? 'bg-[#172a3a] text-cyan-300'
+                  : 'text-[#7f97aa] hover:text-white'
+              }`}
+            >
+              All Outages in Selected Period
+            </button>
+          </div>
+
           <div className="flex items-center bg-[#071018] p-1 rounded-md border border-[#1a2c3b]">
             <button
               type="button"
@@ -172,7 +208,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
               }`}
             >
               <Columns4 className="w-3.5 h-3.5" />
-              4-Column Report Layout
+              4-Col Report
             </button>
             <button
               type="button"
@@ -184,7 +220,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
               }`}
             >
               <LayoutGrid className="w-3.5 h-3.5" />
-              2×2 Expanded Grid
+              2×2 Grid
             </button>
           </div>
 
@@ -196,7 +232,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
             {copiedHandover ? (
               <>
                 <Check className="w-3.5 h-3.5 text-emerald-400" />
-                Copied Shift Endorsement
+                Copied Report
               </>
             ) : (
               <>
@@ -212,7 +248,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#122331] hover:bg-[#193042] text-[#d5e2ec] border border-[#22394c] rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5 text-cyan-400" />
-            Export Active Faults CSV
+            Export Faults CSV
           </button>
         </div>
       </div>
@@ -240,16 +276,16 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
           <div className="border border-[#1c2e3e] bg-[#0c1824] rounded-md overflow-hidden flex-1 flex flex-col">
             <div className="bg-[#991b1b] px-3 py-1.5 flex items-center justify-between">
               <span className="text-[11px] font-semibold text-white">
-                Active BB Outages (Click row to inspect)
+                BB Outages ({scopeMode === 'running_only' ? 'Running' : 'Selected Period'})
               </span>
               <span className="font-mono text-xs font-bold text-white tabular-nums">
-                {faultSummary.bb.activeTickets.length} Running
+                {faultSummary.bb.activeTickets.length} Tickets
               </span>
             </div>
-            <div className="overflow-x-auto flex-1">
+            <div className="overflow-x-auto flex-1 max-h-[340px]">
               <table className="w-full text-left border-collapse text-[11px]">
-                <thead>
-                  <tr className="bg-[#09131d] border-b border-[#1c2e3e] text-[#8da2b5]">
+                <thead className="sticky top-0 bg-[#09131d]">
+                  <tr className="border-b border-[#1c2e3e] text-[#8da2b5]">
                     <th className="py-1.5 px-2 font-semibold">Type</th>
                     <th className="py-1.5 px-2 font-semibold">Ticket</th>
                     <th className="py-1.5 px-1.5 font-semibold">Impact</th>
@@ -258,7 +294,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#152432] font-mono tabular-nums">
-                  {faultSummary.bb.activeTickets.map((t, idx) => (
+                  {faultSummary.bb.activeTickets.slice(0, 50).map((t, idx) => (
                     <tr
                       key={`${t.ticket}-${idx}`}
                       onClick={() => onSelectTicket(t)}
@@ -273,7 +309,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
                       <td className="py-1.5 px-1.5 text-[#a7bdcf] whitespace-nowrap">
                         {t.impactType}
                       </td>
-                      <td className="py-1.5 px-2 font-sans text-[#c2d3e0] max-w-[160px] truncate" title={t.affectedNodes}>
+                      <td className="py-1.5 px-2 font-sans text-[#c2d3e0] max-w-[150px] truncate" title={t.affectedNodes}>
                         {t.affectedNodes || '—'}
                       </td>
                       <td className="py-1.5 px-2 text-right text-[#8da2b5] whitespace-nowrap">
@@ -284,7 +320,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
                   {faultSummary.bb.activeTickets.length === 0 && (
                     <tr>
                       <td colSpan={5} className="py-6 text-center font-sans text-xs text-[#6c8497]">
-                        No active BB outages running.
+                        No BB outages in this filter window.
                       </td>
                     </tr>
                   )}
@@ -309,16 +345,16 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
           <div className="border border-[#1c2e3e] bg-[#0c1824] rounded-md overflow-hidden flex-1 flex flex-col">
             <div className="bg-[#b45309] px-3 py-1.5 flex items-center justify-between">
               <span className="text-[11px] font-semibold text-white">
-                Active OLT Outages (Click row to inspect)
+                OLT Outages ({scopeMode === 'running_only' ? 'Running' : 'Selected Period'})
               </span>
               <span className="font-mono text-xs font-bold text-white tabular-nums">
-                {faultSummary.olt.activeTickets.length} Running
+                {faultSummary.olt.activeTickets.length} Tickets
               </span>
             </div>
-            <div className="overflow-x-auto flex-1">
+            <div className="overflow-x-auto flex-1 max-h-[340px]">
               <table className="w-full text-left border-collapse text-[11px]">
-                <thead>
-                  <tr className="bg-[#09131d] border-b border-[#1c2e3e] text-[#8da2b5]">
+                <thead className="sticky top-0 bg-[#09131d]">
+                  <tr className="border-b border-[#1c2e3e] text-[#8da2b5]">
                     <th className="py-1.5 px-2 font-semibold">Province</th>
                     <th className="py-1.5 px-2 font-semibold">Ticket</th>
                     <th className="py-1.5 px-1.5 font-semibold">Impact</th>
@@ -327,7 +363,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#152432] font-mono tabular-nums">
-                  {faultSummary.olt.activeTickets.map((t, idx) => (
+                  {faultSummary.olt.activeTickets.slice(0, 50).map((t, idx) => (
                     <tr
                       key={`${t.ticket}-${idx}`}
                       onClick={() => onSelectTicket(t)}
@@ -353,7 +389,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
                   {faultSummary.olt.activeTickets.length === 0 && (
                     <tr>
                       <td colSpan={5} className="py-6 text-center font-sans text-xs text-[#6c8497]">
-                        No active OLT outages running.
+                        No OLT outages in this filter window.
                       </td>
                     </tr>
                   )}
@@ -378,16 +414,16 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
           <div className="border border-[#1c2e3e] bg-[#0c1824] rounded-md overflow-hidden flex-1 flex flex-col">
             <div className="bg-[#1d4ed8] px-3 py-1.5 flex items-center justify-between">
               <span className="text-[11px] font-semibold text-white">
-                Active LCP Outages (Includes OLT Port)
+                LCP Outages (Includes OLT Port)
               </span>
               <span className="font-mono text-xs font-bold text-white tabular-nums">
-                {faultSummary.lcp.activeTickets.length} Running
+                {faultSummary.lcp.activeTickets.length} Tickets
               </span>
             </div>
-            <div className="overflow-x-auto flex-1">
+            <div className="overflow-x-auto flex-1 max-h-[340px]">
               <table className="w-full text-left border-collapse text-[11px]">
-                <thead>
-                  <tr className="bg-[#09131d] border-b border-[#1c2e3e] text-[#8da2b5]">
+                <thead className="sticky top-0 bg-[#09131d]">
+                  <tr className="border-b border-[#1c2e3e] text-[#8da2b5]">
                     <th className="py-1.5 px-2 font-semibold">Province</th>
                     <th className="py-1.5 px-2 font-semibold">Ticket</th>
                     <th className="py-1.5 px-1.5 font-semibold">Impact</th>
@@ -397,7 +433,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#152432] font-mono tabular-nums">
-                  {faultSummary.lcp.activeTickets.map((t, idx) => (
+                  {faultSummary.lcp.activeTickets.slice(0, 50).map((t, idx) => (
                     <tr
                       key={`${t.ticket}-${idx}`}
                       onClick={() => onSelectTicket(t)}
@@ -426,7 +462,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
                   {faultSummary.lcp.activeTickets.length === 0 && (
                     <tr>
                       <td colSpan={6} className="py-6 text-center font-sans text-xs text-[#6c8497]">
-                        No active LCP outages running.
+                        No LCP outages in this filter window.
                       </td>
                     </tr>
                   )}
@@ -451,16 +487,16 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
           <div className="border border-[#1c2e3e] bg-[#0c1824] rounded-md overflow-hidden flex-1 flex flex-col">
             <div className="bg-[#15803d] px-3 py-1.5 flex items-center justify-between">
               <span className="text-[11px] font-semibold text-white">
-                Active NAP Outages
+                NAP Outages ({scopeMode === 'running_only' ? 'Running' : 'Selected Period'})
               </span>
               <span className="font-mono text-xs font-bold text-white tabular-nums">
-                {faultSummary.nap.activeTickets.length} Running
+                {faultSummary.nap.activeTickets.length} Tickets
               </span>
             </div>
-            <div className="overflow-x-auto flex-1">
+            <div className="overflow-x-auto flex-1 max-h-[340px]">
               <table className="w-full text-left border-collapse text-[11px]">
-                <thead>
-                  <tr className="bg-[#09131d] border-b border-[#1c2e3e] text-[#8da2b5]">
+                <thead className="sticky top-0 bg-[#09131d]">
+                  <tr className="border-b border-[#1c2e3e] text-[#8da2b5]">
                     <th className="py-1.5 px-2 font-semibold">Province</th>
                     <th className="py-1.5 px-2 font-semibold">Ticket</th>
                     <th className="py-1.5 px-1.5 font-semibold">Impact</th>
@@ -469,7 +505,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#152432] font-mono tabular-nums">
-                  {faultSummary.nap.activeTickets.map((t, idx) => (
+                  {faultSummary.nap.activeTickets.slice(0, 50).map((t, idx) => (
                     <tr
                       key={`${t.ticket}-${idx}`}
                       onClick={() => onSelectTicket(t)}

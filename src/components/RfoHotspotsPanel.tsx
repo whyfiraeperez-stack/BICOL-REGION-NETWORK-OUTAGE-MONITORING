@@ -4,21 +4,19 @@ import { ColumnCountItem, OutageRecord } from '../types/outage';
 interface RfoHotspotsPanelProps {
   records: OutageRecord[];
   columnCounts: ColumnCountItem[];
-  selectedYear: string;
+  activeTimeframeText: string;
 }
 
 export const RfoHotspotsPanel: React.FC<RfoHotspotsPanelProps> = ({
   records,
   columnCounts,
-  selectedYear,
+  activeTimeframeText,
 }) => {
   const filtered = useMemo(() => {
-    return records.filter((r) => {
-      if (r.status !== 'RUNNING' && r.status !== 'COMPLETED') return false;
-      if (selectedYear === 'ALL') return true;
-      return r.effectiveYear === selectedYear;
-    });
-  }, [records, selectedYear]);
+    return records.filter(
+      (r) => r.status === 'RUNNING' || r.status === 'COMPLETED'
+    );
+  }, [records]);
 
   // Top RFO Categories
   const rfoBreakdown = useMemo(() => {
@@ -104,7 +102,7 @@ export const RfoHotspotsPanel: React.FC<RfoHotspotsPanelProps> = ({
         {/* RFO Breakdown */}
         <section className="border border-[#1a2c3b] bg-[#0b1620] rounded-lg p-5">
           <div className="pb-3 mb-4 border-b border-[#182937]">
-            <span className="text-xs text-[#7f97aa]">Column O Analysis</span>
+            <span className="text-xs text-[#7f97aa]">Column O Analysis · {activeTimeframeText}</span>
             <h3 className="text-base font-display font-bold text-white">
               Reason For Outage (RFO) Distribution by Element Type
             </h3>
@@ -148,7 +146,7 @@ export const RfoHotspotsPanel: React.FC<RfoHotspotsPanelProps> = ({
         {/* Top Recurring Municipalities & Nodes */}
         <section className="border border-[#1a2c3b] bg-[#0b1620] rounded-lg p-5">
           <div className="pb-3 mb-4 border-b border-[#182937]">
-            <span className="text-xs text-[#7f97aa]">Chronic Fault Hotspots (Col F & Col J)</span>
+            <span className="text-xs text-[#7f97aa]">Chronic Fault Hotspots (Col F & Col J) · {activeTimeframeText}</span>
             <h3 className="text-base font-display font-bold text-white">
               Top 15 Municipalities & Chronic Nodes by Outage Frequency
             </h3>

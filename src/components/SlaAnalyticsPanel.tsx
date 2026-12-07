@@ -10,13 +10,13 @@ import {
 
 interface SlaAnalyticsPanelProps {
   records: OutageRecord[];
-  selectedYear: string;
+  activeTimeframeText: string;
   onSelectTicket: (record: OutageRecord) => void;
 }
 
 export const SlaAnalyticsPanel: React.FC<SlaAnalyticsPanelProps> = ({
   records,
-  selectedYear,
+  activeTimeframeText,
   onSelectTicket,
 }) => {
   const [selectedTypeFilter, setSelectedTypeFilter] = useState<OutageType | 'ALL'>('ALL');
@@ -25,23 +25,21 @@ export const SlaAnalyticsPanel: React.FC<SlaAnalyticsPanelProps> = ({
   >('ALL');
   const [selectedBucketFilter, setSelectedBucketFilter] = useState<string>('ALL');
 
-  const yearFiltered = useMemo(() => {
-    return records.filter((r) => {
-      if (r.status !== 'RUNNING' && r.status !== 'COMPLETED') return false;
-      if (selectedYear === 'ALL') return true;
-      return r.effectiveYear === selectedYear;
-    });
-  }, [records, selectedYear]);
+  const validRecords = useMemo(() => {
+    return records.filter(
+      (r) => r.status === 'RUNNING' || r.status === 'COMPLETED'
+    );
+  }, [records]);
 
   const slaSummaries: TypeSlaSummary[] = useMemo(() => {
-    return computeSlaByTicketType(yearFiltered);
-  }, [yearFiltered]);
+    return computeSlaByTicketType(validRecords);
+  }, [validRecords]);
 
   // Province x Type SLA Compliance Matrix
   const provinceSlaMatrix = useMemo(() => {
     const types: OutageType[] = ['BB', 'OLT', 'LCP', 'NAP'];
     return BICOL_PROVINCES.map((prov) => {
-      const provRecords = yearFiltered.filter((r) => r.normalizedProvince === prov);
+      const provRecords = validRecords.filter((r) => r.normalizedProvince === prov);
       const byType: Record<
         OutageType,
         { within: number; breached: number; total: number; pct: number }
@@ -77,10 +75,10 @@ export const SlaAnalyticsPanel: React.FC<SlaAnalyticsPanelProps> = ({
         overallPct: totEval > 0 ? (totWithin / totEval) * 100 : 0,
       };
     });
-  }, [yearFiltered]);
+  }, [validRecords]);
 
   const drilledRecords = useMemo(() => {
-    return yearFiltered.filter((r) => {
+    return validRecords.filter((r) => {
       if (selectedTypeFilter !== 'ALL' && r.type !== selectedTypeFilter) return false;
       if (
         selectedComplianceFilter !== 'ALL' &&
@@ -94,10 +92,11 @@ export const SlaAnalyticsPanel: React.FC<SlaAnalyticsPanelProps> = ({
       }
       return true;
     });
-  }, [yearFiltered, selectedTypeFilter, selectedComplianceFilter, selectedBucketFilter]);
+  }, [validRecords, selectedTypeFilter, selectedComplianceFilter, selectedBucketFilter]);
 
   const handleExportSlaSummaryCsv = () => {
     const rows = slaSummaries.map((s) => ({
+      Timeframe: activeTimeframeText,
       'Ticket Type (Col H)': s.type,
       'SLA Target Threshold': `${s.targetHours} Hours`,
       'Total Tickets': s.totalTickets,
@@ -134,7 +133,7 @@ export const SlaAnalyticsPanel: React.FC<SlaAnalyticsPanelProps> = ({
               <span>BB = 8 Hours · OLT = 12 Hours · LCP = 24 Hours · NAP = 24 Hours</span>
             </div>
             <h2 className="text-lg font-display font-bold text-white tracking-tight">
-              SLA Count & Compliance by Ticket Type ({selectedYear === 'ALL' ? 'All Years' : selectedYear})
+              SLA Count & Compliance by Ticket Type ({activeTimeframeText})
             </h2>
           </div>
 
@@ -383,7 +382,7 @@ export const SlaAnalyticsPanel: React.FC<SlaAnalyticsPanelProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 mb-4 border-b border-[#182937]">
           <div>
             <h3 className="text-base font-display font-bold text-white">
-              SLA Audit Records ({drilledRecords.length.toLocaleString()} tickets)
+              SLA Audit Records ({drilledRecords.length.toLocaleString()} tickets in {activeTimeframeText})
             </h3>
             <p className="text-xs text-[#7f97aa]">
               Comparing actual Ageing Hours (Col T) against mandatory Type SLA Target (BB 8h · OLT 12h · LCP 24h · NAP 24h)
@@ -391,7 +390,6 @@ export const SlaAnalyticsPanel: React.FC<SlaAnalyticsPanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Type Filter */}
             <div className="flex items-center bg-[#071018] p-1 rounded-md border border-[#1a2c3b]">
               {(['ALL', 'BB', 'OLT', 'LCP', 'NAP'] as const).map((t) => (
                 <button
@@ -409,7 +407,6 @@ export const SlaAnalyticsPanel: React.FC<SlaAnalyticsPanelProps> = ({
               ))}
             </div>
 
-            {/* Compliance Filter */}
             <div className="flex items-center bg-[#071018] p-1 rounded-md border border-[#1a2c3b]">
               <button
                 type="button"
