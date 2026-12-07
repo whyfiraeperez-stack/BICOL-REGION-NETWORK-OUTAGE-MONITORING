@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import zlib from 'zlib';
 import { createServer as createViteServer } from 'vite';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -11,24 +12,47 @@ const LIVE_WORKER_BASE =
   'https://regional-network-monitoring.almasorupdate.workers.dev/api/sheets';
 
 interface CachedLiveResponse {
-  payload: Record<string, unknown>;
+  jsonBuffer: Buffer;
+  gzipBuffer: Buffer;
   fetchedAt: number;
+  syncedAt: string;
 }
 
 let cachedLiveFull: CachedLiveResponse | null = null;
-let inFlightPromise: Promise<Record<string, unknown> | null> | null = null;
+let inFlightPromise: Promise<CachedLiveResponse | null> | null = null;
+let inFlightStartedAt = 0;
 
-async function fetchUpstreamDatabase(): Promise<Record<string, unknown> | null> {
-  // Share a single in-flight promise so concurrent requests never return null or 502 while refreshing
-  if (inFlightPromise) {
+function encodePayloadToCache(payload: Record<string, unknown>): CachedLiveResponse {
+  const syncedAt =
+    typeof payload.syncedAt === 'string' ? payload.syncedAt : new Date().toISOString();
+  const jsonStr = JSON.stringify({
+    ...payload,
+    syncedAt,
+  });
+  const jsonBuffer = Buffer.from(jsonStr, 'utf-8');
+  const gzipBuffer = zlib.gzipSync(jsonBuffer, { level: zlib.constants.Z_BEST_SPEED });
+  return {
+    jsonBuffer,
+    gzipBuffer,
+    fetchedAt: Date.now(),
+    syncedAt,
+  };
+}
+
+async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
+  const now = Date.now();
+  // Guard against stuck promises: if an in-flight request is younger than 10s, share it; otherwise replace it
+  if (inFlightPromise && now - inFlightStartedAt < 10_000) {
     return inFlightPromise;
   }
 
-  inFlightPromise = (async () => {
+  const requestId = now;
+  inFlightStartedAt = requestId;
+  const currentPromise = (async (): Promise<CachedLiveResponse | null> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 9_500);
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 12000);
-      const upstreamUrl = `${LIVE_WORKER_BASE}?tab=DATABASE&_t=${Date.now()}`;
+      const upstreamUrl = `${LIVE_WORKER_BASE}?tab=DATABASE`;
       const upstream = await fetch(upstreamUrl, {
         headers: {
           accept: 'application/json',
@@ -39,85 +63,86 @@ async function fetchUpstreamDatabase(): Promise<Record<string, unknown> | null> 
         },
         signal: controller.signal,
       });
-      clearTimeout(timeout);
 
       if (!upstream.ok) {
         throw new Error(`Upstream Google Sheet worker returned HTTP ${upstream.status}`);
       }
 
-      const data = (await upstream.json()) as Record<string, unknown>;
-      cachedLiveFull = {
-        payload: data,
-        fetchedAt: Date.now(),
-      };
-      return data;
+      // Read full body inside the abort timeout window so a stalled stream never hangs forever
+      const rawText = await upstream.text();
+      const data = JSON.parse(rawText) as Record<string, unknown>;
+      const encoded = encodePayloadToCache(data);
+      cachedLiveFull = encoded;
+      return encoded;
     } catch (err) {
       console.warn(
         'Background Google Sheet sync notice:',
         err instanceof Error ? err.message : err
       );
-      return cachedLiveFull?.payload ?? null;
+      return cachedLiveFull;
     } finally {
-      inFlightPromise = null;
+      clearTimeout(timeout);
+      if (inFlightStartedAt === requestId) {
+        inFlightPromise = null;
+      }
     }
   })();
 
-  return inFlightPromise;
+  inFlightPromise = currentPromise;
+  return currentPromise;
+}
+
+function sendCachedResponse(
+  req: express.Request,
+  res: express.Response,
+  cacheEntry: CachedLiveResponse
+) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Vary', 'Accept-Encoding');
+
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (acceptEncoding.includes('gzip')) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', String(cacheEntry.gzipBuffer.length));
+    res.status(200).send(cacheEntry.gzipBuffer);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(cacheEntry.jsonBuffer.length));
+  res.status(200).send(cacheEntry.jsonBuffer);
 }
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
-  // Pre-warm live Google Sheet cache immediately on startup and refresh every 4 seconds for fast auto-sync
+  // Pre-warm live Google Sheet cache immediately on startup and refresh every 6 seconds
   fetchUpstreamDatabase();
   setInterval(() => {
     fetchUpstreamDatabase();
-  }, 4_000);
+  }, 6_000);
 
   // Proxy endpoint for real-time Google Sheets sync (DATABASE tab)
   app.get('/api/sheets', async (req, res) => {
     const force = req.query.force === '1';
     const now = Date.now();
 
-    // Serve ultra-fresh cache (< 3 seconds old) immediately unless force=1
-    if (!force && cachedLiveFull && now - cachedLiveFull.fetchedAt < 3_000) {
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ...cachedLiveFull.payload,
-        cached: true,
-      });
+    // If we already have a warm cache, serve it in <10ms (540 KB gzipped)
+    // and trigger a background refresh if cache is > 4s old or force=1
+    if (cachedLiveFull) {
+      const ageMs = now - cachedLiveFull.fetchedAt;
+      if (force || ageMs > 4_000) {
+        fetchUpstreamDatabase();
+      }
+      sendCachedResponse(req, res, cachedLiveFull);
       return;
     }
 
-    // If we already have a very recent cache (< 4 seconds old) even on force=1, return it immediately
-    // while triggering a fresh background pull so the UI responds in <15ms
-    if (cachedLiveFull && now - cachedLiveFull.fetchedAt < 4_000) {
-      fetchUpstreamDatabase();
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ...cachedLiveFull.payload,
-        cached: false,
-      });
-      return;
-    }
-
+    // Cold-start first request: await the initial upstream fetch
     const fresh = await fetchUpstreamDatabase();
     if (fresh) {
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ...fresh,
-        cached: false,
-      });
-      return;
-    }
-
-    if (cachedLiveFull) {
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ...cachedLiveFull.payload,
-        stale: true,
-      });
+      sendCachedResponse(req, res, fresh);
       return;
     }
 

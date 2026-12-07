@@ -59,6 +59,26 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isFetchingRef = useRef<boolean>(false);
+  const hasLiveSyncedRef = useRef<boolean>(false);
+
+  // Load local attached snapshot only if initial live fetch fails before first live sync
+  const loadFallbackSnapshotIfEmpty = useCallback(async () => {
+    if (hasLiveSyncedRef.current) return;
+    try {
+      const res = await fetch('/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_7948e017');
+      if (!res.ok || hasLiveSyncedRef.current) return;
+      const csvText = await res.text();
+      if (hasLiveSyncedRef.current) return;
+      const parsed = parseOutageDatabaseCsv(csvText);
+      if (parsed.records.length > 0 && !hasLiveSyncedRef.current) {
+        setRecords((prev) => (prev.length === 0 ? parsed.records : prev));
+        setColumnCounts((prev) => (prev.length === 0 ? parsed.columnCounts : prev));
+        setLastSyncedAt('Local Bicol Snapshot (Retrying Live Sheet...)');
+      }
+    } catch {
+      // Ignore fallback error; next 5s tick will retry live sheet
+    }
+  }, []);
 
   // Sync live data from Google Sheet via /api/sheets proxy using direct JSON row parser
   const syncLiveGoogleSheet = useCallback(
@@ -67,6 +87,9 @@ export default function App() {
       isFetchingRef.current = true;
       setSyncState('syncing');
 
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8500);
+
       try {
         const url = forceRefresh
           ? `/api/sheets?tab=DATABASE&force=1&_t=${Date.now()}`
@@ -74,6 +97,7 @@ export default function App() {
         const res = await fetch(url, {
           headers: { accept: 'application/json' },
           cache: 'no-store',
+          signal: controller.signal,
         });
 
         if (!res.ok) {
@@ -87,6 +111,7 @@ export default function App() {
         }
 
         const parsed = parseOutageDatabaseJsonRows(sheet.rows, sheet.headers);
+        hasLiveSyncedRef.current = true;
         setRecords(parsed.records);
         setColumnCounts(parsed.columnCounts);
         setDataSource('LIVE_SHEET');
@@ -102,16 +127,16 @@ export default function App() {
           setSyncMessage('');
         }
       } catch {
-        // Keep dataSource === 'LIVE_SHEET' active so fast 5s auto-sync keeps polling
-        // and never overwrites live data with an older snapshot
         setSyncState('error');
         setSyncCountdown(2);
+        await loadFallbackSnapshotIfEmpty();
       } finally {
+        clearTimeout(timeout);
         setIsLoading(false);
         isFetchingRef.current = false;
       }
     },
-    []
+    [loadFallbackSnapshotIfEmpty]
   );
 
   // Initial boot: Fetch Live Google Sheet immediately
@@ -245,12 +270,31 @@ export default function App() {
     };
   }, [records, dateBasis]);
 
+  // Computed current value for the unified Date-by-Month dropdown
+  const dropdownValue = useMemo(() => {
+    if (selectedDate !== 'ALL') {
+      return selectedDate;
+    }
+    if (selectedMonth !== 'ALL' && selectedYear !== 'ALL') {
+      return `MONTH:${selectedYear}:${selectedMonth}`;
+    }
+    return 'ALL';
+  }, [selectedDate, selectedMonth, selectedYear]);
+
   // Single Date-of-Every-Month Dropdown Handler
   const handleDateDropdownChange = (val: string) => {
     if (val === 'ALL') {
       setSelectedDate('ALL');
       setSelectedMonth('ALL');
       setSelectedYear('ALL');
+      return;
+    }
+
+    if (val.startsWith('MONTH:')) {
+      const [, yr, mo] = val.split(':');
+      setSelectedDate('ALL');
+      setSelectedYear(yr || 'ALL');
+      setSelectedMonth(mo || 'ALL');
       return;
     }
 
@@ -506,16 +550,23 @@ export default function App() {
         <div className="max-w-[1600px] mx-auto space-y-2.5">
           {/* Row 1: Single Dropdown of Dates of Every Month + Fast 5s Sync Controls */}
           <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label
+                htmlFor="date-by-month-dropdown"
+                className="text-xs font-semibold text-[#9fb4c7] whitespace-nowrap"
+              >
+                Date by Month:
+              </label>
               {/* Single Dropdown of Dates of Every Month (grouped by Month-Year) */}
               <select
+                id="date-by-month-dropdown"
                 aria-label="Dates of Every Month"
-                value={selectedDate}
+                value={dropdownValue}
                 onChange={(e) => handleDateDropdownChange(e.target.value)}
-                className="bg-[#071018] border border-cyan-500/40 text-xs font-mono font-medium text-cyan-300 rounded-md px-3 py-1.5 focus:outline-none focus:border-cyan-400"
+                className="bg-[#071018] border border-cyan-500/40 text-xs font-mono font-medium text-cyan-300 rounded-md px-3 py-1.5 focus:outline-none focus:border-cyan-400 min-w-[290px]"
               >
                 <option value="ALL">
-                  Select Date by Month (Full Database · {records.length.toLocaleString()} Records)
+                  Full Database (2025–2026 · {records.length.toLocaleString()} Records)
                 </option>
                 {datesByMonthGroups.groups.map((grp) => (
                   <optgroup
@@ -524,9 +575,13 @@ export default function App() {
                       grp.running > 0 ? ` · ${grp.running} RUN` : ''
                     })`}
                   >
+                    <option value={`MONTH:${grp.year}:${grp.month}`}>
+                      ★ All {grp.groupKey} Dates ({grp.total.toLocaleString()} tickets
+                      {grp.running > 0 ? ` · ${grp.running} RUN` : ''})
+                    </option>
                     {grp.dates.map((d) => (
                       <option key={d.dateKey} value={d.dateKey}>
-                        {d.dateLabel} — {d.month} ({d.total} tickets
+                        {d.dateLabel} ({d.total} tickets
                         {d.running > 0 ? ` · ${d.running} RUN` : ''})
                       </option>
                     ))}
