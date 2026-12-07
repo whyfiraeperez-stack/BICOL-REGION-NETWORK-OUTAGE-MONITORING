@@ -195,41 +195,33 @@ export function parseFlexibleDate(str: string): Date | null {
   const cleaned = str.trim();
 
   // Check DD-MMM-YYYY format (e.g. "7-Dec-2026" or "07-Dec-2026")
-  const dmyMatch = cleaned.match(/^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/);
+  const dmyMatch = cleaned.match(/^(\d{1,2})-([A-Za-z]{3})-(\d{4})/);
   if (dmyMatch) {
     const day = parseInt(dmyMatch[1], 10);
     const monIdx = SHORT_TO_MONTH_INDEX[dmyMatch[2].toLowerCase()];
     const year = parseInt(dmyMatch[3], 10);
-    if (monIdx !== undefined && year >= 2020 && year <= 2030) {
+    if (monIdx !== undefined && year >= 2020 && year <= 2030 && day >= 1 && day <= 31) {
       return new Date(year, monIdx, day, 12, 0, 0);
     }
   }
 
-  // Check YYYY-MM-DD format
+  // Check YYYY-MM-DD format (timezone-independent calendar date extraction)
   const isoMatch = cleaned.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (isoMatch) {
     const year = parseInt(isoMatch[1], 10);
     const month = parseInt(isoMatch[2], 10) - 1;
     const day = parseInt(isoMatch[3], 10);
-    const parsed = new Date(cleaned);
-    if (!isNaN(parsed.getTime()) && year >= 2020 && year <= 2030) {
-      return parsed;
-    }
     if (year >= 2020 && year <= 2030 && month >= 0 && month <= 11 && day >= 1 && day <= 31) {
       return new Date(year, month, day, 12, 0, 0);
     }
   }
 
-  // Check MM/DD/YYYY format
+  // Check MM/DD/YYYY format (timezone-independent calendar date extraction)
   const mdyMatch = cleaned.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
   if (mdyMatch) {
     const month = parseInt(mdyMatch[1], 10) - 1;
     const day = parseInt(mdyMatch[2], 10);
     const year = parseInt(mdyMatch[3], 10);
-    const parsed = new Date(cleaned);
-    if (!isNaN(parsed.getTime()) && year >= 2020 && year <= 2030) {
-      return parsed;
-    }
     if (year >= 2020 && year <= 2030 && month >= 0 && month <= 11 && day >= 1 && day <= 31) {
       return new Date(year, month, day, 12, 0, 0);
     }
@@ -238,9 +230,18 @@ export function parseFlexibleDate(str: string): Date | null {
   const fallback = new Date(cleaned);
   if (!isNaN(fallback.getTime())) {
     const yr = fallback.getFullYear();
-    if (yr >= 2020 && yr <= 2030) return fallback;
+    if (yr >= 2020 && yr <= 2030) {
+      return new Date(yr, fallback.getMonth(), fallback.getDate(), 12, 0, 0);
+    }
   }
   return null;
+}
+
+function parseTimestampForDuration(str: string): Date | null {
+  if (!str || !str.trim()) return null;
+  const parsed = new Date(str.trim());
+  if (!isNaN(parsed.getTime())) return parsed;
+  return parseFlexibleDate(str);
 }
 
 export function formatCanonicalDate(d: Date | null): {
@@ -305,9 +306,6 @@ function normalizeOutageType(raw: string): OutageType | '' {
   return '';
 }
 
-/**
- * Extracts a date from the ticket number prefix TT-YYYYMMDD-XXXXXX if timestamp strings are malformed.
- */
 function parseDateFromTicketId(ticketId: string): Date | null {
   const m = ticketId.match(/TT-?(\d{4})(\d{2})(\d{2})/i);
   if (!m) return null;
@@ -318,6 +316,255 @@ function parseDateFromTicketId(ticketId: string): Date | null {
     return new Date(yr, mo, day, 12, 0, 0);
   }
   return null;
+}
+
+function extractTicketFromSubject(subject: string, rowNum: number): string {
+  const m = subject.match(/(TT-?\d{8}-\d+)/i);
+  if (m) return m[1].toUpperCase();
+  return `ROW-${rowNum}`;
+}
+
+function processSingleRowArray(
+  row: string[],
+  rowIndex: number,
+  colPopulatedCounts: number[],
+  nowRef: Date
+): OutageRecord | null {
+  if (!row || row.length < 8) return null;
+
+  const rawColA = (row[0] || '').trim();
+  const colB = (row[1] || '').trim();
+  const subject = (row[3] || '').trim();
+  const isTbdRow = rawColA === 'TBD' && colB === 'TBD';
+
+  if (!isTbdRow && row.some((cell) => (cell || '').trim() !== '')) {
+    for (let c = 0; c < 24; c++) {
+      const val = (row[c] || '').trim();
+      if (val !== '' && val !== 'TBD') {
+        colPopulatedCounts[c]++;
+      }
+    }
+  }
+
+  const statusLower = colB.toLowerCase();
+  let status: TicketStatus = 'OTHER';
+  if (statusLower === 'running') {
+    status = 'RUNNING';
+  } else if (statusLower === 'completed') {
+    status = 'COMPLETED';
+  }
+
+  // Keep rows that either have a valid TICKET (Col A) OR have a valid Running/Completed STATUS (Col B)
+  if ((!rawColA && status === 'OTHER') || isTbdRow) return null;
+
+  const colA = rawColA || extractTicketFromSubject(subject, rowIndex);
+
+  const impactType = (row[2] || '').trim().toUpperCase();
+  const province = (row[4] || '').trim().toUpperCase();
+  const municipality = (row[5] || '').trim().toUpperCase();
+  const barangay = (row[6] || '').trim();
+  const type = normalizeOutageType(row[7] || '');
+  const ticketType = (row[8] || '').trim().toUpperCase();
+  const affectedNodes = (row[9] || '').trim();
+  const oltPort = (row[10] || '').trim();
+  const downtime = (row[11] || '').trim();
+  const etr = (row[12] || '').trim();
+  const dateRestored = (row[13] || '').trim();
+  const rfo = (row[14] || '').trim().toUpperCase();
+  const rfoRemarks = (row[15] || '').trim();
+  const actionTaken = (row[16] || '').trim();
+  const affectedClients = (row[17] || '').trim();
+  const ageingDays = (row[18] || '').trim();
+  const ageingHours = (row[19] || '').trim();
+  const slaBucket = (row[20] || '').trim();
+  const rawMonthCompleted = (row[21] || '').trim();
+  const sortKey = (row[22] || '').trim();
+  const rawYearCompleted = (row[23] || '').trim();
+
+  const dateReference = (row[24] || '').trim();
+  const rawDowntimeMonth = (row[25] || '').trim();
+  const rawDowntimeYear = (row[26] || '').trim();
+  const dateCreatedReference = (row[30] || '').trim();
+  const msp = (row[31] || '').trim().toUpperCase();
+  const finalProvince = (row[33] || '').trim().toUpperCase();
+
+  // Strictly preserve Col E (PROVINCE) so Province x Month counts match the spreadsheet's Col E exactly
+  const normalizedProvince = province || 'UNSPECIFIED';
+
+  const downtimeDt =
+    parseFlexibleDate(dateCreatedReference) ||
+    parseFlexibleDate(downtime) ||
+    parseDateFromTicketId(colA);
+  const downtimeCanonical = formatCanonicalDate(downtimeDt);
+
+  const restoredDt =
+    parseFlexibleDate(dateReference) ||
+    parseFlexibleDate(dateRestored) ||
+    downtimeDt;
+  const restoredCanonical = formatCanonicalDate(restoredDt);
+
+  const monthCompleted = normalizeMonth(rawMonthCompleted, null);
+  const downtimeMonth = normalizeMonth(rawDowntimeMonth, downtimeDt);
+  const yearCompleted = normalizeYear(rawYearCompleted, null);
+  const downtimeYear = normalizeYear(rawDowntimeYear, downtimeDt);
+
+  // Align effectiveDateKey and effectiveDateLabel with downtimeCanonical (Col AE / Col L)
+  // so every date in the Date-by-Month dropdown matches Col Z (DOWNTIME MONTH) & Col AA (DOWNTIME YEAR) 100%
+  const effectiveDateKey =
+    downtimeCanonical.dateKey || restoredCanonical.dateKey;
+
+  const effectiveDateLabel =
+    downtimeCanonical.dateLabel || restoredCanonical.dateLabel;
+
+  // Use Col Z (DOWNTIME MONTH) as the primary 100%-coverage month key across Running & Completed,
+  // while also storing strict Col V (monthCompleted) for Month Completed view
+  const effectiveMonth =
+    downtimeMonth ||
+    downtimeCanonical.monthName ||
+    monthCompleted ||
+    restoredCanonical.monthName ||
+    '';
+
+  const effectiveYear =
+    downtimeYear ||
+    downtimeCanonical.yearStr ||
+    yearCompleted ||
+    restoredCanonical.yearStr ||
+    '';
+
+  let ageingHoursNum: number | null = null;
+  if (ageingHours) {
+    const m = ageingHours.replace(/,/g, '').match(/([0-9]+(?:\.[0-9]+)?)/);
+    if (m) {
+      ageingHoursNum = parseFloat(m[1]);
+    }
+  }
+
+  if (ageingHoursNum === null && downtime) {
+    const startDt = parseTimestampForDuration(downtime);
+    const endDt =
+      status === 'COMPLETED' && dateRestored
+        ? parseTimestampForDuration(dateRestored)
+        : nowRef;
+    if (startDt && endDt && endDt.getTime() >= startDt.getTime()) {
+      ageingHoursNum = (endDt.getTime() - startDt.getTime()) / (1000 * 60 * 60);
+    }
+  }
+
+  const slaTargetHours = type ? SLA_TARGETS[type] : 24;
+
+  let slaCompliance: SlaComplianceStatus = 'UNSPECIFIED';
+  if (ageingHoursNum !== null) {
+    slaCompliance =
+      ageingHoursNum <= slaTargetHours ? 'WITHIN_SLA' : 'BREACHED_SLA';
+  } else if (slaBucket) {
+    const b = slaBucket.toLowerCase();
+    if (slaTargetHours === 8) {
+      slaCompliance = b.includes('within 8') ? 'WITHIN_SLA' : 'BREACHED_SLA';
+    } else if (slaTargetHours === 12) {
+      slaCompliance =
+        b.includes('within 8') || b.includes('within 12')
+          ? 'WITHIN_SLA'
+          : 'BREACHED_SLA';
+    } else {
+      slaCompliance =
+        b.includes('within 8') ||
+        b.includes('within 12') ||
+        b.includes('within 24')
+          ? 'WITHIN_SLA'
+          : 'BREACHED_SLA';
+    }
+  }
+
+  return {
+    rowIndex,
+    ticket: colA,
+    rawStatus: colB,
+    status,
+    impactType,
+    subject,
+    province,
+    normalizedProvince,
+    municipality,
+    barangay,
+    type,
+    ticketType,
+    affectedNodes,
+    oltPort,
+    downtime,
+    etr,
+    dateRestored,
+    rfo,
+    rfoRemarks,
+    actionTaken,
+    affectedClients,
+    ageingDays,
+    ageingHours,
+    slaBucket,
+    monthCompleted,
+    sortKey,
+    yearCompleted,
+    dateReference,
+    downtimeMonth,
+    downtimeYear,
+    dateCreatedReference,
+    msp,
+    finalProvince,
+    downtimeDateKey: downtimeCanonical.dateKey,
+    downtimeDateLabel: downtimeCanonical.dateLabel,
+    restoredDateKey: restoredCanonical.dateKey,
+    restoredDateLabel: restoredCanonical.dateLabel,
+    effectiveDateKey,
+    effectiveDateLabel,
+    effectiveMonth,
+    effectiveYear,
+    ageingHoursNum,
+    liveAgeingFormatted: formatDurationFromHours(ageingHoursNum),
+    slaTargetHours,
+    slaCompliance,
+  };
+}
+
+/**
+ * Direct fast parser for JSON rows returned by `/api/sheets?tab=DATABASE`.
+ */
+export function parseOutageDatabaseJsonRows(
+  jsonRows: Record<string, unknown>[],
+  headers?: string[]
+): {
+  records: OutageRecord[];
+  columnCounts: ColumnCountItem[];
+} {
+  if (!Array.isArray(jsonRows) || jsonRows.length === 0) {
+    return { records: [], columnCounts: [] };
+  }
+
+  const orderedKeys =
+    headers && headers.length >= 24
+      ? headers
+      : Object.keys(jsonRows[0] || {});
+
+  const colPopulatedCounts = new Array(24).fill(0);
+  const records: OutageRecord[] = [];
+  const nowRef = new Date();
+
+  for (let i = 0; i < jsonRows.length; i++) {
+    const obj = jsonRows[i] || {};
+    const rowArr = orderedKeys.map((k) => String(obj[k] ?? ''));
+    const rec = processSingleRowArray(rowArr, i + 2, colPopulatedCounts, nowRef);
+    if (rec) {
+      records.push(rec);
+    }
+  }
+
+  const columnCounts: ColumnCountItem[] = COLUMN_GUIDE_META.map((meta) => ({
+    colLetter: meta.letter,
+    colName: meta.name,
+    populatedCount: colPopulatedCounts[meta.index],
+    description: meta.description,
+  }));
+
+  return { records, columnCounts };
 }
 
 export function parseOutageDatabaseCsv(csvText: string): {
@@ -335,202 +582,15 @@ export function parseOutageDatabaseCsv(csvText: string): {
   const nowRef = new Date();
 
   for (let i = 0; i < dataRows.length; i++) {
-    const row = dataRows[i];
-    if (!row || row.length < 8) continue;
-
-    const colA = (row[0] || '').trim();
-    const colB = (row[1] || '').trim();
-    const isTbdRow = colA === 'TBD' && colB === 'TBD';
-
-    if (!isTbdRow && row.some((cell) => cell.trim() !== '')) {
-      for (let c = 0; c < 24; c++) {
-        const val = (row[c] || '').trim();
-        if (val !== '' && val !== 'TBD') {
-          colPopulatedCounts[c]++;
-        }
-      }
+    const rec = processSingleRowArray(
+      dataRows[i],
+      i + 2,
+      colPopulatedCounts,
+      nowRef
+    );
+    if (rec) {
+      records.push(rec);
     }
-
-    if (!colA || isTbdRow) continue;
-
-    const statusLower = colB.toLowerCase();
-    let status: TicketStatus = 'OTHER';
-    if (statusLower === 'running') {
-      status = 'RUNNING';
-    } else if (statusLower === 'completed') {
-      status = 'COMPLETED';
-    }
-
-    const impactType = (row[2] || '').trim().toUpperCase();
-    const subject = (row[3] || '').trim();
-    const province = (row[4] || '').trim().toUpperCase();
-    const municipality = (row[5] || '').trim().toUpperCase();
-    const barangay = (row[6] || '').trim();
-    const type = normalizeOutageType(row[7] || '');
-    const ticketType = (row[8] || '').trim().toUpperCase();
-    const affectedNodes = (row[9] || '').trim();
-    const oltPort = (row[10] || '').trim();
-    const downtime = (row[11] || '').trim();
-    const etr = (row[12] || '').trim();
-    const dateRestored = (row[13] || '').trim();
-    const rfo = (row[14] || '').trim().toUpperCase();
-    const rfoRemarks = (row[15] || '').trim();
-    const actionTaken = (row[16] || '').trim();
-    const affectedClients = (row[17] || '').trim();
-    const ageingDays = (row[18] || '').trim();
-    const ageingHours = (row[19] || '').trim();
-    const slaBucket = (row[20] || '').trim();
-    const rawMonthCompleted = (row[21] || '').trim();
-    const sortKey = (row[22] || '').trim();
-    const rawYearCompleted = (row[23] || '').trim();
-
-    const dateReference = (row[24] || '').trim();
-    const rawDowntimeMonth = (row[25] || '').trim();
-    const rawDowntimeYear = (row[26] || '').trim();
-    const dateCreatedReference = (row[30] || '').trim();
-    const msp = (row[31] || '').trim().toUpperCase();
-    const finalProvince = (row[33] || '').trim().toUpperCase();
-
-    const isBicolProv = (p: string) =>
-      (BICOL_PROVINCES as readonly string[]).includes(p);
-
-    const normalizedProvince = isBicolProv(province)
-      ? province
-      : isBicolProv(finalProvince)
-      ? finalProvince
-      : province || 'UNSPECIFIED';
-
-    // Parse canonical Downtime Date (from Col L: DOWNTIME, or Col AE: DATE CREATED REFERENCE, or ticket ID)
-    const downtimeDt =
-      parseFlexibleDate(downtime) ||
-      parseFlexibleDate(dateCreatedReference) ||
-      parseDateFromTicketId(colA);
-    const downtimeCanonical = formatCanonicalDate(downtimeDt);
-
-    // Parse canonical Restored / Date Reference (from Col N: DATE RESTORED, or Col Y: DATE REFERENCE)
-    const restoredDt =
-      parseFlexibleDate(dateRestored) ||
-      parseFlexibleDate(dateReference) ||
-      downtimeDt;
-    const restoredCanonical = formatCanonicalDate(restoredDt);
-
-    const monthCompleted = normalizeMonth(rawMonthCompleted, restoredDt);
-    const downtimeMonth = normalizeMonth(rawDowntimeMonth, downtimeDt);
-    const yearCompleted = normalizeYear(rawYearCompleted, restoredDt);
-    const downtimeYear = normalizeYear(rawDowntimeYear, downtimeDt);
-
-    const effectiveDateKey =
-      status === 'RUNNING'
-        ? downtimeCanonical.dateKey || restoredCanonical.dateKey
-        : restoredCanonical.dateKey || downtimeCanonical.dateKey;
-
-    const effectiveDateLabel =
-      status === 'RUNNING'
-        ? downtimeCanonical.dateLabel || restoredCanonical.dateLabel
-        : restoredCanonical.dateLabel || downtimeCanonical.dateLabel;
-
-    const effectiveMonth =
-      status === 'RUNNING'
-        ? downtimeMonth || downtimeCanonical.monthName || monthCompleted || 'December'
-        : monthCompleted || restoredCanonical.monthName || downtimeMonth || '';
-
-    const effectiveYear =
-      status === 'RUNNING'
-        ? downtimeYear || downtimeCanonical.yearStr || yearCompleted || '2026'
-        : yearCompleted || restoredCanonical.yearStr || downtimeYear || '';
-
-    // Parse numeric ageing hours
-    let ageingHoursNum: number | null = null;
-    if (ageingHours) {
-      const m = ageingHours.replace(/,/g, '').match(/([0-9]+(?:\.[0-9]+)?)/);
-      if (m) {
-        ageingHoursNum = parseFloat(m[1]);
-      }
-    }
-
-    if (ageingHoursNum === null && downtime) {
-      const startDt = parseFlexibleDate(downtime);
-      const endDt =
-        status === 'COMPLETED' && dateRestored
-          ? parseFlexibleDate(dateRestored)
-          : nowRef;
-      if (startDt && endDt && endDt.getTime() >= startDt.getTime()) {
-        ageingHoursNum = (endDt.getTime() - startDt.getTime()) / (1000 * 60 * 60);
-      }
-    }
-
-    const slaTargetHours = type ? SLA_TARGETS[type] : 24;
-
-    let slaCompliance: SlaComplianceStatus = 'UNSPECIFIED';
-    if (ageingHoursNum !== null) {
-      slaCompliance =
-        ageingHoursNum <= slaTargetHours ? 'WITHIN_SLA' : 'BREACHED_SLA';
-    } else if (slaBucket) {
-      const b = slaBucket.toLowerCase();
-      if (slaTargetHours === 8) {
-        slaCompliance = b.includes('within 8') ? 'WITHIN_SLA' : 'BREACHED_SLA';
-      } else if (slaTargetHours === 12) {
-        slaCompliance =
-          b.includes('within 8') || b.includes('within 12')
-            ? 'WITHIN_SLA'
-            : 'BREACHED_SLA';
-      } else {
-        slaCompliance =
-          b.includes('within 8') ||
-          b.includes('within 12') ||
-          b.includes('within 24')
-            ? 'WITHIN_SLA'
-            : 'BREACHED_SLA';
-      }
-    }
-
-    records.push({
-      rowIndex: i + 2,
-      ticket: colA,
-      rawStatus: colB,
-      status,
-      impactType,
-      subject,
-      province,
-      normalizedProvince,
-      municipality,
-      barangay,
-      type,
-      ticketType,
-      affectedNodes,
-      oltPort,
-      downtime,
-      etr,
-      dateRestored,
-      rfo,
-      rfoRemarks,
-      actionTaken,
-      affectedClients,
-      ageingDays,
-      ageingHours,
-      slaBucket,
-      monthCompleted,
-      sortKey,
-      yearCompleted,
-      dateReference,
-      downtimeMonth,
-      downtimeYear,
-      dateCreatedReference,
-      msp,
-      finalProvince,
-      downtimeDateKey: downtimeCanonical.dateKey,
-      downtimeDateLabel: downtimeCanonical.dateLabel,
-      restoredDateKey: restoredCanonical.dateKey,
-      restoredDateLabel: restoredCanonical.dateLabel,
-      effectiveDateKey,
-      effectiveDateLabel,
-      effectiveMonth,
-      effectiveYear,
-      ageingHoursNum,
-      liveAgeingFormatted: formatDurationFromHours(ageingHoursNum),
-      slaTargetHours,
-      slaCompliance,
-    });
   }
 
   const columnCounts: ColumnCountItem[] = COLUMN_GUIDE_META.map((meta) => ({
@@ -556,20 +616,32 @@ export function getRecordTimeframe(
   dateKey: string;
   dateLabel: string;
 } {
+  if (basis === 'completed') {
+    return {
+      year:
+        record.status === 'RUNNING'
+          ? record.downtimeYear || record.effectiveYear
+          : record.yearCompleted || record.effectiveYear,
+      month:
+        record.status === 'RUNNING'
+          ? record.downtimeMonth || record.effectiveMonth
+          : record.monthCompleted || record.effectiveMonth,
+      dateKey:
+        record.status === 'RUNNING'
+          ? record.downtimeDateKey || record.effectiveDateKey
+          : record.restoredDateKey || record.effectiveDateKey,
+      dateLabel:
+        record.status === 'RUNNING'
+          ? record.downtimeDateLabel || record.effectiveDateLabel
+          : record.restoredDateLabel || record.effectiveDateLabel,
+    };
+  }
   if (basis === 'downtime') {
     return {
       year: record.downtimeYear || record.effectiveYear,
       month: record.downtimeMonth || record.effectiveMonth,
       dateKey: record.downtimeDateKey || record.effectiveDateKey,
       dateLabel: record.downtimeDateLabel || record.effectiveDateLabel,
-    };
-  }
-  if (basis === 'completed') {
-    return {
-      year: record.yearCompleted || record.effectiveYear,
-      month: record.monthCompleted || record.effectiveMonth,
-      dateKey: record.restoredDateKey || record.effectiveDateKey,
-      dateLabel: record.restoredDateLabel || record.effectiveDateLabel,
     };
   }
   return {
@@ -582,8 +654,6 @@ export function getRecordTimeframe(
 
 /**
  * Computes the Network Fault Summary Report (BB, OLT, LCP, NAP) synchronized with the filtered records.
- * When `scopeMode` is 'running_only' (default when Running tickets exist), counts Running tickets as DOWN.
- * When `scopeMode` is 'all_in_period' (useful when inspecting a past completed date/month), counts all filtered outages in that period.
  */
 export function buildFaultSummaryReport(
   records: OutageRecord[],
@@ -611,12 +681,26 @@ export function buildFaultSummaryReport(
     .filter((r) => r.type === 'NAP')
     .sort((a, b) => a.province.localeCompare(b.province));
 
-  // 1. BB Summary Table
-  const txbbDirectDown = bbActive.filter((r) => r.province === 'TXBB').length;
-  const ipbbDirectDown = bbActive.filter((r) => r.province === 'IPBB').length;
-  const nbbDown = bbActive.filter((r) => r.province === 'NBB').length;
-  const slzDown = bbActive.filter((r) => r.province === 'SLZ RBB').length;
-  const metroDown = bbActive.filter((r) => r.province === 'METRO').length;
+  // 1. BB Summary Table (check both Col I TICKET TYPE and Col E PROVINCE)
+  const txbbDirectDown = bbActive.filter(
+    (r) => r.ticketType === 'TXBB' || r.province === 'TXBB'
+  ).length;
+  const ipbbDirectDown = bbActive.filter(
+    (r) => r.ticketType === 'IPBB' || r.province === 'IPBB'
+  ).length;
+  const nbbDown = bbActive.filter(
+    (r) => r.ticketType === 'NBB' || r.province === 'NBB'
+  ).length;
+  const slzDown = bbActive.filter(
+    (r) =>
+      r.ticketType === 'SLZ' ||
+      r.ticketType === 'RBB' ||
+      r.ticketType === 'SLZ RBB' ||
+      r.province === 'SLZ RBB'
+  ).length;
+  const metroDown = bbActive.filter(
+    (r) => r.ticketType === 'METRO' || r.province === 'METRO'
+  ).length;
 
   const bbSummaryRows: FacilitySummaryRow[] = [
     {
@@ -656,7 +740,10 @@ export function buildFaultSummaryReport(
     },
   ];
 
-  const bbTotalUp = Math.max(0, 8 - nbbDown) + Math.max(0, 9 - slzDown) + Math.max(0, 10 - metroDown);
+  const bbTotalUp =
+    Math.max(0, 8 - nbbDown) +
+    Math.max(0, 9 - slzDown) +
+    Math.max(0, 10 - metroDown);
   const bbTotalDown = bbActive.length;
   const bbTotalRow: FacilitySummaryRow = {
     label: 'TOTAL',
@@ -673,9 +760,7 @@ export function buildFaultSummaryReport(
 
   const oltSummaryRows: FacilitySummaryRow[] = SUMMARY_PROVINCES_ORDER.map((prov) => {
     const total = OLT_FACILITY_TOTALS[prov] || 0;
-    const down = oltActive.filter(
-      (r) => r.province === prov || r.normalizedProvince === prov
-    ).length;
+    const down = oltActive.filter((r) => r.province === prov).length;
     const up = Math.max(0, total - down);
     oltTotalUp += up;
     oltTotalDown += down;
@@ -707,9 +792,7 @@ export function buildFaultSummaryReport(
 
   const lcpSummaryRows: FacilitySummaryRow[] = SUMMARY_PROVINCES_ORDER.map((prov) => {
     const total = LCP_FACILITY_TOTALS[prov] || 0;
-    const down = lcpActive.filter(
-      (r) => r.province === prov || r.normalizedProvince === prov
-    ).length;
+    const down = lcpActive.filter((r) => r.province === prov).length;
     const up = Math.max(0, total - down);
     lcpTotalUp += up;
     lcpTotalDown += down;
@@ -741,9 +824,7 @@ export function buildFaultSummaryReport(
 
   const napSummaryRows: FacilitySummaryRow[] = SUMMARY_PROVINCES_ORDER.map((prov) => {
     const total = NAP_FACILITY_TOTALS[prov] || 0;
-    const down = napActive.filter(
-      (r) => r.province === prov || r.normalizedProvince === prov
-    ).length;
+    const down = napActive.filter((r) => r.province === prov).length;
     const up = Math.max(0, total - down);
     napTotalUp += up;
     napTotalDown += down;

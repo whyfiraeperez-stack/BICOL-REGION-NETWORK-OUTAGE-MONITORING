@@ -301,7 +301,7 @@ export const FaultSummaryReport: React.FC<FaultSummaryReportProps> = ({
                       className="hover:bg-[#15283a] cursor-pointer transition-colors"
                     >
                       <td className="py-1.5 px-2 font-sans font-medium text-[#d5e2ec] whitespace-nowrap">
-                        {t.province}
+                        {t.ticketType || t.province}
                       </td>
                       <td className="py-1.5 px-2 text-rose-300 font-medium whitespace-nowrap">
                         {t.ticket}

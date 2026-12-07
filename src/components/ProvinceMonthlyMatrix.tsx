@@ -21,6 +21,11 @@ interface ProvinceMonthlyMatrixProps {
 
 const THREE_PROVINCE_PRESETS: { id: string; label: string; provinces: string[] }[] = [
   {
+    id: 'all5',
+    label: 'All 5 Bicol Provinces (CamSur · Albay · Masbate · CamNorte · Sorsogon)',
+    provinces: [...BICOL_PROVINCES],
+  },
+  {
     id: 'top3',
     label: '3-Province Core (Camarines Sur · Albay · Masbate)',
     provinces: ['CAMARINES SUR', 'ALBAY', 'MASBATE'],
@@ -35,11 +40,6 @@ const THREE_PROVINCE_PRESETS: { id: string; label: string; provinces: string[] }
     label: '3-Province South (Albay · Sorsogon · Masbate)',
     provinces: ['ALBAY', 'SORSOGON', 'MASBATE'],
   },
-  {
-    id: 'all5',
-    label: 'All 5 Bicol Provinces (CamSur · Albay · Masbate · CamNorte · Sorsogon)',
-    provinces: [...BICOL_PROVINCES],
-  },
 ];
 
 export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
@@ -52,7 +52,10 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
   onSelectMonthGlobal,
   onSelectTicket,
 }) => {
-  const [presetId, setPresetId] = useState<string>('top3');
+  const [presetId, setPresetId] = useState<string>('all5');
+  const [matrixMonthCol, setMatrixMonthCol] = useState<'col_z_downtime' | 'col_v_completed'>(
+    'col_z_downtime'
+  );
   const [activeProvinceFilter, setActiveProvinceFilter] = useState<string>('ALL');
   const [activeStatusFilter, setActiveStatusFilter] = useState<'ALL' | 'RUNNING' | 'COMPLETED'>('ALL');
   const [activeTypeFilter, setActiveTypeFilter] = useState<string>('ALL');
@@ -63,19 +66,33 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
     THREE_PROVINCE_PRESETS.find((p) => p.id === presetId) || THREE_PROVINCE_PRESETS[0];
   const displayedProvinces = activePreset.provinces;
 
-  // Build Month x Province Matrix counts.
-  // When a specific Date is selected, the matrix filters to that date; otherwise it shows all 12 months for the selected Year.
+  // Build Month x Province Matrix counts directly from the spreadsheet rows.
   const matrixPool = useMemo(() => {
     return allRecords.filter((r) => {
       if (r.status !== 'RUNNING' && r.status !== 'COMPLETED') return false;
-      const tf = getRecordTimeframe(r, dateBasis);
-      if (selectedYear !== 'ALL' && tf.year !== selectedYear) return false;
-      if (selectedDate !== 'ALL' && tf.dateKey !== selectedDate) return false;
+      const yr =
+        matrixMonthCol === 'col_v_completed' && r.status === 'COMPLETED'
+          ? r.yearCompleted || r.effectiveYear
+          : r.downtimeYear || r.effectiveYear;
+      if (selectedYear !== 'ALL' && yr !== selectedYear) return false;
+      if (selectedDate !== 'ALL') {
+        const tf = getRecordTimeframe(r, dateBasis);
+        if (tf.dateKey !== selectedDate) return false;
+      }
       return true;
     });
-  }, [allRecords, dateBasis, selectedYear, selectedDate]);
+  }, [allRecords, dateBasis, selectedYear, selectedDate, matrixMonthCol]);
 
   const matrixData = useMemo(() => {
+    const getRowMonth = (r: OutageRecord) => {
+      if (matrixMonthCol === 'col_v_completed') {
+        return r.status === 'RUNNING'
+          ? r.downtimeMonth || r.effectiveMonth
+          : r.monthCompleted || r.downtimeMonth || r.effectiveMonth;
+      }
+      return r.downtimeMonth || r.effectiveMonth;
+    };
+
     const rows = MONTHS_ORDERED.map((month) => {
       const byProvince: Record<string, { running: number; completed: number; total: number }> = {};
       let rowRunning = 0;
@@ -86,9 +103,9 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
       }
 
       for (const r of matrixPool) {
-        const tf = getRecordTimeframe(r, dateBasis);
-        if (tf.month !== month) continue;
-        const p = r.normalizedProvince;
+        const m = getRowMonth(r);
+        if (m !== month) continue;
+        const p = r.province;
         if (!byProvince[p]) continue;
 
         if (r.status === 'RUNNING') {
@@ -136,7 +153,7 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
       grandCompleted,
       grandTotal: grandRunning + grandCompleted,
     };
-  }, [matrixPool, displayedProvinces, dateBasis, selectedMonth]);
+  }, [matrixPool, displayedProvinces, matrixMonthCol, selectedMonth]);
 
   // Filter the 13-column database table using the globally synchronized timeFilteredRecords
   const filteredTableRecords = useMemo(() => {
@@ -145,10 +162,7 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
       if (r.status !== 'RUNNING' && r.status !== 'COMPLETED') return false;
 
       if (activeProvinceFilter !== 'ALL') {
-        if (
-          r.normalizedProvince !== activeProvinceFilter &&
-          r.province !== activeProvinceFilter
-        ) {
+        if (r.province !== activeProvinceFilter) {
           return false;
         }
       }
@@ -241,9 +255,9 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 pb-4 mb-4 border-b border-[#182937]">
           <div>
             <div className="flex items-center gap-2 text-xs text-[#7f97aa] mb-1">
-              <span>Database Tab Aggregation</span>
+              <span>Database Tab Col E (PROVINCE) × Col B (STATUS)</span>
               <span aria-hidden="true">·</span>
-              <span>Synchronized with Top Month & Date Dropdowns</span>
+              <span>Synchronized with Live Spreadsheet & Month/Date Dropdowns</span>
             </div>
             <h2 className="text-lg font-display font-bold text-white tracking-tight">
               Running & Completed Count by Province and Month ({selectedYear === 'ALL' ? '2025–2026' : selectedYear}
@@ -253,6 +267,22 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              aria-label="Spreadsheet Month Column"
+              value={matrixMonthCol}
+              onChange={(e) =>
+                setMatrixMonthCol(e.target.value as 'col_z_downtime' | 'col_v_completed')
+              }
+              className="bg-[#071018] border border-[#1f3447] text-xs font-medium text-cyan-300 rounded-md px-3 py-1.5 focus:outline-none focus:border-cyan-500"
+            >
+              <option value="col_z_downtime">
+                Month Column: Downtime Month (Col Z · 100% DB Rows)
+              </option>
+              <option value="col_v_completed">
+                Month Column: Month Completed (Col V + Running)
+              </option>
+            </select>
+
             <select
               aria-label="Province group preset"
               value={presetId}
@@ -310,12 +340,12 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
                     {prov}
                   </span>
                   <span className="text-[11px] text-[#7f97aa] font-mono tabular-nums">
-                    Total: {pTot.total.toLocaleString()}
+                    TOT: {pTot.total.toLocaleString()}
                   </span>
                 </div>
                 <div className="flex items-baseline justify-between font-mono tabular-nums">
                   <div>
-                    <span className="text-xs text-[#7f97aa] mr-1.5">Running:</span>
+                    <span className="text-xs text-[#7f97aa] mr-1.5">RUN:</span>
                     <span
                       className={`text-base font-bold ${
                         pTot.running > 0 ? 'text-amber-400' : 'text-[#8da2b5]'
@@ -325,7 +355,7 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
                     </span>
                   </div>
                   <div>
-                    <span className="text-xs text-[#7f97aa] mr-1.5">Completed:</span>
+                    <span className="text-xs text-[#7f97aa] mr-1.5">COMP:</span>
                     <span className="text-base font-bold text-emerald-400">
                       {pTot.completed.toLocaleString()}
                     </span>
@@ -502,7 +532,7 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
               <span>13-Column Operational View</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums text-cyan-300">
-                {filteredTableRecords.length.toLocaleString()} matching records in selected Month/Date
+                {filteredTableRecords.length.toLocaleString()} matching records
               </span>
             </div>
             <h3 className="text-base font-display font-bold text-white">
@@ -538,7 +568,7 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
         </div>
 
         {/* Filter Controls Bar */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 mb-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 mb-4">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[#6c8497] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -564,20 +594,6 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
             ))}
             <option value="TXBB">TXBB (Backbone)</option>
             <option value="IPBB">IPBB (Backbone)</option>
-          </select>
-
-          <select
-            aria-label="Filter by Month (Synced with Global Bar)"
-            value={selectedMonth}
-            onChange={(e) => onSelectMonthGlobal(e.target.value)}
-            className="bg-[#071018] border border-[#1f3447] rounded-md px-3 py-1.5 text-xs text-cyan-300 font-medium focus:outline-none focus:border-cyan-500"
-          >
-            <option value="ALL">All Months (Jan–Dec)</option>
-            {MONTHS_ORDERED.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
           </select>
 
           <select
