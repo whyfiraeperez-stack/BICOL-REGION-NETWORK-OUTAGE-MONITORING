@@ -22,6 +22,56 @@ let cachedLiveFull: CachedLiveResponse | null = null;
 let inFlightPromise: Promise<CachedLiveResponse | null> | null = null;
 let inFlightStartedAt = 0;
 
+function parseRawCsvServer(csvText: string): string[][] {
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentCell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < csvText.length; i++) {
+    const ch = csvText[i];
+    const next = csvText[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        currentCell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        currentCell += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        currentRow.push(currentCell);
+        currentCell = '';
+      } else if (ch === '\r' && next === '\n') {
+        currentRow.push(currentCell);
+        rows.push(currentRow);
+        currentRow = [];
+        currentCell = '';
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        currentRow.push(currentCell);
+        rows.push(currentRow);
+        currentRow = [];
+        currentCell = '';
+      } else {
+        currentCell += ch;
+      }
+    }
+  }
+
+  if (currentCell.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentCell);
+    rows.push(currentRow);
+  }
+
+  return rows;
+}
+
 function encodePayloadToCache(payload: Record<string, unknown>): CachedLiveResponse {
   const syncedAt =
     typeof payload.syncedAt === 'string' ? payload.syncedAt : new Date().toISOString();
@@ -39,9 +89,54 @@ function encodePayloadToCache(payload: Record<string, unknown>): CachedLiveRespo
   };
 }
 
+function prewarmFromLatestAttachedCsv(): void {
+  try {
+    const candidates = [
+      path.join(__dirname, 'public/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_b6dc1044'),
+      path.join(__dirname, 'public/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_7948e017'),
+    ];
+    for (const filePath of candidates) {
+      if (!fs.existsSync(filePath)) continue;
+      const csvText = fs.readFileSync(filePath, 'utf-8');
+      const parsedRows = parseRawCsvServer(csvText);
+      if (parsedRows.length <= 1) continue;
+      const rawHeaders = parsedRows[0].map((h, i) => (h && h.trim() ? h.trim() : `Column ${i + 1}`));
+      const jsonRows: Record<string, string>[] = [];
+      for (let r = 1; r < parsedRows.length; r++) {
+        const rowArr = parsedRows[r];
+        if (!rowArr || rowArr.length < 5) continue;
+        // Skip completely empty trailing rows
+        if ((rowArr[0] || '').trim() === 'TBD' && (rowArr[1] || '').trim() === 'TBD') continue;
+        if (!rowArr.some((c) => (c || '').trim() !== '' && (c || '').trim() !== 'TBD')) continue;
+        const obj: Record<string, string> = {};
+        for (let c = 0; c < rawHeaders.length; c++) {
+          obj[rawHeaders[c]] = rowArr[c] ?? '';
+        }
+        jsonRows.push(obj);
+      }
+
+      if (jsonRows.length > 0) {
+        cachedLiveFull = encodePayloadToCache({
+          syncedAt: new Date().toISOString(),
+          sheets: {
+            DATABASE: {
+              headers: rawHeaders,
+              rows: jsonRows,
+            },
+          },
+        });
+        // Set fetchedAt to 0 so the very first live upstream fetch replaces it immediately
+        cachedLiveFull.fetchedAt = 0;
+        break;
+      }
+    }
+  } catch (err) {
+    console.warn('Pre-warm CSV notice:', err instanceof Error ? err.message : err);
+  }
+}
+
 async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
   const now = Date.now();
-  // Guard against stuck promises: if an in-flight request is younger than 10s, share it; otherwise replace it
   if (inFlightPromise && now - inFlightStartedAt < 10_000) {
     return inFlightPromise;
   }
@@ -68,7 +163,6 @@ async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
         throw new Error(`Upstream Google Sheet worker returned HTTP ${upstream.status}`);
       }
 
-      // Read full body inside the abort timeout window so a stalled stream never hangs forever
       const rawText = await upstream.text();
       const data = JSON.parse(rawText) as Record<string, unknown>;
       const encoded = encodePayloadToCache(data);
@@ -117,19 +211,21 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  // Pre-warm live Google Sheet cache immediately on startup and refresh every 6 seconds
+  // Synchronously pre-warm cache at t=0ms from latest attached spreadsheet (b6dc1044)
+  // so cold-start page refreshes NEVER fail or fall back to older snapshots
+  prewarmFromLatestAttachedCsv();
+
+  // Immediately pull live Google Sheet and refresh every 5 seconds
   fetchUpstreamDatabase();
   setInterval(() => {
     fetchUpstreamDatabase();
-  }, 6_000);
+  }, 5_000);
 
   // Proxy endpoint for real-time Google Sheets sync (DATABASE tab)
   app.get('/api/sheets', async (req, res) => {
     const force = req.query.force === '1';
     const now = Date.now();
 
-    // If we already have a warm cache, serve it in <10ms (540 KB gzipped)
-    // and trigger a background refresh if cache is > 4s old or force=1
     if (cachedLiveFull) {
       const ageMs = now - cachedLiveFull.fetchedAt;
       if (force || ageMs > 4_000) {
@@ -139,7 +235,6 @@ async function startServer() {
       return;
     }
 
-    // Cold-start first request: await the initial upstream fetch
     const fresh = await fetchUpstreamDatabase();
     if (fresh) {
       sendCachedResponse(req, res, fresh);

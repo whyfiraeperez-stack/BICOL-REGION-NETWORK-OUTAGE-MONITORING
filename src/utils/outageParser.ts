@@ -391,45 +391,46 @@ function processSingleRowArray(
   // Strictly preserve Col E (PROVINCE) so Province x Month counts match the spreadsheet's Col E exactly
   const normalizedProvince = province || 'UNSPECIFIED';
 
+  // Col L (DOWNTIME) / Col AE (DATE CREATED REFERENCE)
   const downtimeDt =
     parseFlexibleDate(dateCreatedReference) ||
     parseFlexibleDate(downtime) ||
     parseDateFromTicketId(colA);
   const downtimeCanonical = formatCanonicalDate(downtimeDt);
 
-  const restoredDt =
+  // Col Y (DATE REFERENCE) is strictly the Date of the Month per user's Column Guide
+  const dateRefDt =
     parseFlexibleDate(dateReference) ||
     parseFlexibleDate(dateRestored) ||
     downtimeDt;
-  const restoredCanonical = formatCanonicalDate(restoredDt);
+  const dateRefCanonical = formatCanonicalDate(dateRefDt);
 
   const monthCompleted = normalizeMonth(rawMonthCompleted, null);
-  const downtimeMonth = normalizeMonth(rawDowntimeMonth, downtimeDt);
+  // Col Z (DOWNTIME MONTH) is strictly the Month per user's Column Guide
+  const downtimeMonth = normalizeMonth(rawDowntimeMonth, downtimeDt || dateRefDt);
   const yearCompleted = normalizeYear(rawYearCompleted, null);
-  const downtimeYear = normalizeYear(rawDowntimeYear, downtimeDt);
+  const downtimeYear = normalizeYear(rawDowntimeYear, downtimeDt || dateRefDt);
 
-  // Align effectiveDateKey and effectiveDateLabel with downtimeCanonical (Col AE / Col L)
-  // so every date in the Date-by-Month dropdown matches Col Z (DOWNTIME MONTH) & Col AA (DOWNTIME YEAR) 100%
+  // Use Col Y (DATE REFERENCE) as the authoritative date of the month
   const effectiveDateKey =
-    downtimeCanonical.dateKey || restoredCanonical.dateKey;
+    dateRefCanonical.dateKey || downtimeCanonical.dateKey;
 
   const effectiveDateLabel =
-    downtimeCanonical.dateLabel || restoredCanonical.dateLabel;
+    dateRefCanonical.dateLabel || downtimeCanonical.dateLabel;
 
-  // Use Col Z (DOWNTIME MONTH) as the primary 100%-coverage month key across Running & Completed,
-  // while also storing strict Col V (monthCompleted) for Month Completed view
+  // Use Col Z (DOWNTIME MONTH) as the authoritative month
   const effectiveMonth =
     downtimeMonth ||
+    dateRefCanonical.monthName ||
     downtimeCanonical.monthName ||
     monthCompleted ||
-    restoredCanonical.monthName ||
     '';
 
   const effectiveYear =
     downtimeYear ||
+    dateRefCanonical.yearStr ||
     downtimeCanonical.yearStr ||
     yearCompleted ||
-    restoredCanonical.yearStr ||
     '';
 
   let ageingHoursNum: number | null = null;
@@ -512,8 +513,8 @@ function processSingleRowArray(
     finalProvince,
     downtimeDateKey: downtimeCanonical.dateKey,
     downtimeDateLabel: downtimeCanonical.dateLabel,
-    restoredDateKey: restoredCanonical.dateKey,
-    restoredDateLabel: restoredCanonical.dateLabel,
+    restoredDateKey: dateRefCanonical.dateKey,
+    restoredDateLabel: dateRefCanonical.dateLabel,
     effectiveDateKey,
     effectiveDateLabel,
     effectiveMonth,

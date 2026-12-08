@@ -61,11 +61,11 @@ export default function App() {
   const isFetchingRef = useRef<boolean>(false);
   const hasLiveSyncedRef = useRef<boolean>(false);
 
-  // Load local attached snapshot only if initial live fetch fails before first live sync
+  // Load latest attached snapshot only if initial live fetch fails before first live sync
   const loadFallbackSnapshotIfEmpty = useCallback(async () => {
     if (hasLiveSyncedRef.current) return;
     try {
-      const res = await fetch('/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_7948e017');
+      const res = await fetch('/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_b6dc1044');
       if (!res.ok || hasLiveSyncedRef.current) return;
       const csvText = await res.text();
       if (hasLiveSyncedRef.current) return;
@@ -73,7 +73,7 @@ export default function App() {
       if (parsed.records.length > 0 && !hasLiveSyncedRef.current) {
         setRecords((prev) => (prev.length === 0 ? parsed.records : prev));
         setColumnCounts((prev) => (prev.length === 0 ? parsed.columnCounts : prev));
-        setLastSyncedAt('Local Bicol Snapshot (Retrying Live Sheet...)');
+        setLastSyncedAt('Latest Bicol Spreadsheet Snapshot');
       }
     } catch {
       // Ignore fallback error; next 5s tick will retry live sheet
@@ -185,7 +185,7 @@ export default function App() {
     reader.readAsText(file);
   };
 
-  // Build Dates of Every Month grouped by Month-Year (<optgroup label="December 2026">, etc.)
+  // Build Dates of Every Month: Col Y (DATE REFERENCE) for date of the month, grouped by Col Z (DOWNTIME MONTH)
   const datesByMonthGroups = useMemo(() => {
     const dateMap = new Map<
       string,
@@ -207,7 +207,11 @@ export default function App() {
 
       const parts = tf.dateKey.split('-');
       const yr = parts[0] || tf.year;
-      const moIdx = Math.max(0, Math.min(11, parseInt(parts[1] || '1', 10) - 1));
+      const dateMoIdx = Math.max(0, Math.min(11, parseInt(parts[1] || '1', 10) - 1));
+      const colZIdx = MONTHS_ORDERED.indexOf(
+        (r.downtimeMonth || tf.month) as (typeof MONTHS_ORDERED)[number]
+      );
+      const moIdx = colZIdx >= 0 ? colZIdx : dateMoIdx;
       const moName = MONTHS_ORDERED[moIdx];
 
       const existing = dateMap.get(tf.dateKey) || {
@@ -298,19 +302,10 @@ export default function App() {
       return;
     }
 
-    // Selecting a specific date (YYYY-MM-DD) syncs selectedDate, selectedMonth, and selectedYear
+    // Selecting a specific date (YYYY-MM-DD from Col Y DATE REFERENCE) filters strictly by Col Y
     setSelectedDate(val);
-    const parts = val.split('-');
-    if (parts.length === 3) {
-      const yr = parts[0];
-      const moIdx = parseInt(parts[1], 10) - 1;
-      if (yr === '2025' || yr === '2026') {
-        setSelectedYear(yr);
-      }
-      if (moIdx >= 0 && moIdx < 12) {
-        setSelectedMonth(MONTHS_ORDERED[moIdx]);
-      }
-    }
+    setSelectedMonth('ALL');
+    setSelectedYear('ALL');
   };
 
   // Matrix row click handler (allows clicking a Month row in the Province Matrix)
