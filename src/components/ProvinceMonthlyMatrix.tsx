@@ -86,11 +86,9 @@ export const ProvinceMonthlyMatrix: React.FC<ProvinceMonthlyMatrixProps> = ({
   const matrixData = useMemo(() => {
     const getRowMonth = (r: OutageRecord) => {
       if (matrixMonthCol === 'col_v_completed') {
-        return r.status === 'RUNNING'
-          ? r.downtimeMonth || r.effectiveMonth
-          : r.monthCompleted || r.downtimeMonth || r.effectiveMonth;
+        return r.status === 'RUNNING' ? r.downtimeMonth : r.monthCompleted;
       }
-      return r.downtimeMonth || r.effectiveMonth;
+      return r.downtimeMonth;
     };
 
     const rows = MONTHS_ORDERED.map((month) => {

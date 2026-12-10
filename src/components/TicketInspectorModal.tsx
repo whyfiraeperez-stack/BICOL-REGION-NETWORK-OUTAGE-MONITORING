@@ -41,6 +41,8 @@ export const TicketInspectorModal: React.FC<TicketInspectorModalProps> = ({
     { col: 'Col U', label: 'SLA BUCKET', value: record.slaBucket || '—', mono: true },
     { col: 'Col V', label: 'MONTH COMPLETED', value: record.monthCompleted || '—' },
     { col: 'Col X', label: 'YEAR COMPLETED', value: record.yearCompleted || '—', mono: true },
+    { col: 'Col Y', label: 'DATE REFERENCE (DATE)', value: record.dateReference || record.effectiveDateLabel || '—', mono: true },
+    { col: 'Col Z', label: 'DOWNTIME MONTH (MONTH)', value: record.downtimeMonth || record.effectiveMonth || '—' },
   ];
 
   return (

@@ -133,6 +133,8 @@ export const COLUMN_GUIDE_META: {
   { letter: 'V', name: 'MONTH COMPLETED', index: 21, description: 'Calendar month of ticket completion' },
   { letter: 'W', name: 'SORT', index: 22, description: 'Chronological month-year sort key' },
   { letter: 'X', name: 'YEAR COMPLETED', index: 23, description: 'Calendar year of ticket completion (2025 / 2026)' },
+  { letter: 'Y', name: 'DATE REFERENCE', index: 24, description: 'Authoritative Date of the Month (DD-MMM-YYYY)' },
+  { letter: 'Z', name: 'DOWNTIME MONTH', index: 25, description: 'Authoritative Month (January–December)' },
 ];
 
 /**
@@ -338,7 +340,7 @@ function processSingleRowArray(
   const isTbdRow = rawColA === 'TBD' && colB === 'TBD';
 
   if (!isTbdRow && row.some((cell) => (cell || '').trim() !== '')) {
-    for (let c = 0; c < 24; c++) {
+    for (let c = 0; c < 26; c++) {
       const val = (row[c] || '').trim();
       if (val !== '' && val !== 'TBD') {
         colPopulatedCounts[c]++;
@@ -384,6 +386,7 @@ function processSingleRowArray(
   const dateReference = (row[24] || '').trim();
   const rawDowntimeMonth = (row[25] || '').trim();
   const rawDowntimeYear = (row[26] || '').trim();
+  const rawTypeSlaColAd = (row[29] || '').trim();
   const dateCreatedReference = (row[30] || '').trim();
   const msp = (row[31] || '').trim().toUpperCase();
   const finalProvince = (row[33] || '').trim().toUpperCase();
@@ -399,54 +402,48 @@ function processSingleRowArray(
   const downtimeCanonical = formatCanonicalDate(downtimeDt);
 
   // Col Y (DATE REFERENCE) is strictly the Date of the Month per user's Column Guide
-  const dateRefDt =
-    parseFlexibleDate(dateReference) ||
-    parseFlexibleDate(dateRestored) ||
-    downtimeDt;
+  const dateRefDt = parseFlexibleDate(dateReference);
   const dateRefCanonical = formatCanonicalDate(dateRefDt);
 
   const monthCompleted = normalizeMonth(rawMonthCompleted, null);
   // Col Z (DOWNTIME MONTH) is strictly the Month per user's Column Guide
-  const downtimeMonth = normalizeMonth(rawDowntimeMonth, downtimeDt || dateRefDt);
+  const downtimeMonth = normalizeMonth(rawDowntimeMonth, null);
   const yearCompleted = normalizeYear(rawYearCompleted, null);
-  const downtimeYear = normalizeYear(rawDowntimeYear, downtimeDt || dateRefDt);
+  const downtimeYear = normalizeYear(rawDowntimeYear, null);
 
-  // Use Col Y (DATE REFERENCE) as the authoritative date of the month
-  const effectiveDateKey =
-    dateRefCanonical.dateKey || downtimeCanonical.dateKey;
+  // Use Col Y (DATE REFERENCE) strictly as the authoritative date of the month
+  const effectiveDateKey = dateRefCanonical.dateKey;
+  const effectiveDateLabel = dateRefCanonical.dateLabel;
 
-  const effectiveDateLabel =
-    dateRefCanonical.dateLabel || downtimeCanonical.dateLabel;
-
-  // Use Col Z (DOWNTIME MONTH) as the authoritative month
-  const effectiveMonth =
-    downtimeMonth ||
-    dateRefCanonical.monthName ||
-    downtimeCanonical.monthName ||
-    monthCompleted ||
-    '';
-
+  // Use Col Z (DOWNTIME MONTH) strictly as the authoritative month
+  const effectiveMonth = downtimeMonth;
   const effectiveYear =
     downtimeYear ||
     dateRefCanonical.yearStr ||
-    downtimeCanonical.yearStr ||
     yearCompleted ||
+    downtimeCanonical.yearStr ||
     '';
 
   let ageingHoursNum: number | null = null;
   if (ageingHours) {
-    const m = ageingHours.replace(/,/g, '').match(/([0-9]+(?:\.[0-9]+)?)/);
+    const m = ageingHours.replace(/,/g, '').match(/(-?[0-9]+(?:\.[0-9]+)?)/);
     if (m) {
-      ageingHoursNum = parseFloat(m[1]);
+      const parsedHrs = parseFloat(m[1]);
+      if (!isNaN(parsedHrs) && parsedHrs >= 0) {
+        ageingHoursNum = parsedHrs;
+      }
     }
   }
 
-  if (ageingHoursNum === null && downtime) {
+  // Only calculate live elapsed duration for RUNNING tickets (or COMPLETED tickets with a valid DATE RESTORED)
+  if (ageingHoursNum === null && downtime && !ageingHours.trim().startsWith('-')) {
     const startDt = parseTimestampForDuration(downtime);
     const endDt =
-      status === 'COMPLETED' && dateRestored
+      status === 'RUNNING'
+        ? nowRef
+        : status === 'COMPLETED' && dateRestored
         ? parseTimestampForDuration(dateRestored)
-        : nowRef;
+        : null;
     if (startDt && endDt && endDt.getTime() >= startDt.getTime()) {
       ageingHoursNum = (endDt.getTime() - startDt.getTime()) / (1000 * 60 * 60);
     }
@@ -454,8 +451,13 @@ function processSingleRowArray(
 
   const slaTargetHours = type ? SLA_TARGETS[type] : 24;
 
+  // Match the spreadsheet's Type-Specific SLA formula in Col AD (row[29]) when populated
   let slaCompliance: SlaComplianceStatus = 'UNSPECIFIED';
-  if (ageingHoursNum !== null) {
+  if (rawTypeSlaColAd) {
+    slaCompliance = rawTypeSlaColAd.toLowerCase().startsWith('1. within')
+      ? 'WITHIN_SLA'
+      : 'BREACHED_SLA';
+  } else if (ageingHoursNum !== null && ageingHoursNum >= 0) {
     slaCompliance =
       ageingHoursNum <= slaTargetHours ? 'WITHIN_SLA' : 'BREACHED_SLA';
   } else if (slaBucket) {
@@ -541,11 +543,11 @@ export function parseOutageDatabaseJsonRows(
   }
 
   const orderedKeys =
-    headers && headers.length >= 24
+    headers && headers.length >= 26
       ? headers
       : Object.keys(jsonRows[0] || {});
 
-  const colPopulatedCounts = new Array(24).fill(0);
+  const colPopulatedCounts = new Array(26).fill(0);
   const records: OutageRecord[] = [];
   const nowRef = new Date();
 
@@ -578,7 +580,7 @@ export function parseOutageDatabaseCsv(csvText: string): {
   }
 
   const dataRows = rawRows.slice(1);
-  const colPopulatedCounts = new Array(24).fill(0);
+  const colPopulatedCounts = new Array(26).fill(0);
   const records: OutageRecord[] = [];
   const nowRef = new Date();
 

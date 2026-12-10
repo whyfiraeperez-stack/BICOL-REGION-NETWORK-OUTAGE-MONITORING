@@ -1,12 +1,10 @@
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import zlib from 'zlib';
 import { createServer as createViteServer } from 'vite';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const ROOT_DIR = process.cwd();
 
 const LIVE_WORKER_BASE =
   'https://regional-network-monitoring.almasorupdate.workers.dev/api/sheets';
@@ -19,6 +17,7 @@ interface CachedLiveResponse {
 }
 
 let cachedLiveFull: CachedLiveResponse | null = null;
+let hasSyncedLiveUpstream = false;
 let inFlightPromise: Promise<CachedLiveResponse | null> | null = null;
 let inFlightStartedAt = 0;
 
@@ -89,11 +88,30 @@ function encodePayloadToCache(payload: Record<string, unknown>): CachedLiveRespo
   };
 }
 
+const LIVE_DISK_CACHE_PATH = '/tmp/bicol_live_sheet_cache.json';
+
 function prewarmFromLatestAttachedCsv(): void {
+  // 1. First check if we have a recent live Google Sheet payload persisted on disk
+  try {
+    if (fs.existsSync(LIVE_DISK_CACHE_PATH)) {
+      const rawJson = fs.readFileSync(LIVE_DISK_CACHE_PATH, 'utf-8');
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && parsed.sheets) {
+        cachedLiveFull = encodePayloadToCache(parsed);
+        cachedLiveFull.fetchedAt = 0;
+        return;
+      }
+    }
+  } catch {
+    // Fall through to attached CSV snapshot
+  }
+
+  // 2. Fall back to latest attached Bicol spreadsheet CSV (eda3cc67)
   try {
     const candidates = [
-      path.join(__dirname, 'public/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_b6dc1044'),
-      path.join(__dirname, 'public/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_7948e017'),
+      path.join(ROOT_DIR, 'public/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_eda3cc67'),
+      path.join(ROOT_DIR, 'public/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_b6dc1044'),
+      path.join(ROOT_DIR, 'public/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_7948e017'),
     ];
     for (const filePath of candidates) {
       if (!fs.existsSync(filePath)) continue;
@@ -105,7 +123,6 @@ function prewarmFromLatestAttachedCsv(): void {
       for (let r = 1; r < parsedRows.length; r++) {
         const rowArr = parsedRows[r];
         if (!rowArr || rowArr.length < 5) continue;
-        // Skip completely empty trailing rows
         if ((rowArr[0] || '').trim() === 'TBD' && (rowArr[1] || '').trim() === 'TBD') continue;
         if (!rowArr.some((c) => (c || '').trim() !== '' && (c || '').trim() !== 'TBD')) continue;
         const obj: Record<string, string> = {};
@@ -125,7 +142,6 @@ function prewarmFromLatestAttachedCsv(): void {
             },
           },
         });
-        // Set fetchedAt to 0 so the very first live upstream fetch replaces it immediately
         cachedLiveFull.fetchedAt = 0;
         break;
       }
@@ -137,7 +153,8 @@ function prewarmFromLatestAttachedCsv(): void {
 
 async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
   const now = Date.now();
-  if (inFlightPromise && now - inFlightStartedAt < 10_000) {
+  // Upstream Google Sheets worker takes 10-16s for 6,364 rows; guard up to 26s
+  if (inFlightPromise && now - inFlightStartedAt < 26_000) {
     return inFlightPromise;
   }
 
@@ -145,7 +162,7 @@ async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
   inFlightStartedAt = requestId;
   const currentPromise = (async (): Promise<CachedLiveResponse | null> => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 9_500);
+    const timeout = setTimeout(() => controller.abort(), 25_000);
     try {
       const upstreamUrl = `${LIVE_WORKER_BASE}?tab=DATABASE`;
       const upstream = await fetch(upstreamUrl, {
@@ -167,6 +184,13 @@ async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
       const data = JSON.parse(rawText) as Record<string, unknown>;
       const encoded = encodePayloadToCache(data);
       cachedLiveFull = encoded;
+      hasSyncedLiveUpstream = true;
+
+      // Persist latest live sheet snapshot to disk asynchronously
+      fs.promises
+        .writeFile(LIVE_DISK_CACHE_PATH, encoded.jsonBuffer)
+        .catch(() => undefined);
+
       return encoded;
     } catch (err) {
       console.warn(
@@ -186,11 +210,20 @@ async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
   return currentPromise;
 }
 
+function startSequentialLiveSyncLoop(): void {
+  const runIteration = async () => {
+    await fetchUpstreamDatabase();
+    setTimeout(runIteration, 3_000);
+  };
+  runIteration();
+}
+
 function sendCachedResponse(
   req: express.Request,
   res: express.Response,
   cacheEntry: CachedLiveResponse
 ) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Vary', 'Accept-Encoding');
@@ -211,24 +244,30 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  // Synchronously pre-warm cache at t=0ms from latest attached spreadsheet (b6dc1044)
-  // so cold-start page refreshes NEVER fail or fall back to older snapshots
+  // Synchronously pre-warm cache at t=0ms from latest persisted live cache or attached CSV (eda3cc67)
   prewarmFromLatestAttachedCsv();
 
-  // Immediately pull live Google Sheet and refresh every 5 seconds
-  fetchUpstreamDatabase();
-  setInterval(() => {
-    fetchUpstreamDatabase();
-  }, 5_000);
+  // Start non-overlapping background polling loop against live Google Sheet worker
+  startSequentialLiveSyncLoop();
 
   // Proxy endpoint for real-time Google Sheets sync (DATABASE tab)
   app.get('/api/sheets', async (req, res) => {
     const force = req.query.force === '1';
     const now = Date.now();
 
+    // If the container just started and hasn't completed its first live upstream pull yet,
+    // await the live upstream fetch so cold-start tabs immediately receive live Google Sheet data
+    if (!hasSyncedLiveUpstream) {
+      const firstLive = await fetchUpstreamDatabase();
+      if (firstLive) {
+        sendCachedResponse(req, res, firstLive);
+        return;
+      }
+    }
+
     if (cachedLiveFull) {
       const ageMs = now - cachedLiveFull.fetchedAt;
-      if (force || ageMs > 4_000) {
+      if (force || ageMs > 3_500) {
         fetchUpstreamDatabase();
       }
       sendCachedResponse(req, res, cachedLiveFull);
@@ -253,10 +292,10 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.join(__dirname, 'dist');
+    const distPath = path.join(ROOT_DIR, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
+      app.use((_req, res) => {
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }

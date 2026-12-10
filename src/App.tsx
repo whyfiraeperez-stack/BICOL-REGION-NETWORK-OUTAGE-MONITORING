@@ -65,7 +65,7 @@ export default function App() {
   const loadFallbackSnapshotIfEmpty = useCallback(async () => {
     if (hasLiveSyncedRef.current) return;
     try {
-      const res = await fetch('/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_b6dc1044');
+      const res = await fetch('/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_eda3cc67');
       if (!res.ok || hasLiveSyncedRef.current) return;
       const csvText = await res.text();
       if (hasLiveSyncedRef.current) return;
@@ -87,29 +87,50 @@ export default function App() {
       isFetchingRef.current = true;
       setSyncState('syncing');
 
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8500);
+      const fetchOnce = async (isRetry: boolean) => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 25000);
+        try {
+          const url =
+            forceRefresh && !isRetry
+              ? `/api/sheets?tab=DATABASE&force=1&_t=${Date.now()}`
+              : `/api/sheets?tab=DATABASE&_t=${Date.now()}`;
+          const res = await fetch(url, {
+            headers: { accept: 'application/json' },
+            cache: 'no-store',
+            credentials: 'include',
+            signal: controller.signal,
+          });
+
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+
+          const data = await res.json();
+          const sheet = data?.sheets?.DATABASE;
+          if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length === 0) {
+            throw new Error('Empty DATABASE response');
+          }
+          return data;
+        } finally {
+          clearTimeout(timeout);
+        }
+      };
 
       try {
-        const url = forceRefresh
-          ? `/api/sheets?tab=DATABASE&force=1&_t=${Date.now()}`
-          : `/api/sheets?tab=DATABASE&_t=${Date.now()}`;
-        const res = await fetch(url, {
-          headers: { accept: 'application/json' },
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
+        let data;
+        try {
+          data = await fetchOnce(false);
+        } catch (firstErr) {
+          // If cold start fails once, retry immediately without force=1 before falling back
+          if (!hasLiveSyncedRef.current) {
+            data = await fetchOnce(true);
+          } else {
+            throw firstErr;
+          }
         }
 
-        const data = await res.json();
-        const sheet = data?.sheets?.DATABASE;
-        if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length === 0) {
-          throw new Error('Empty DATABASE response');
-        }
-
+        const sheet = data.sheets.DATABASE;
         const parsed = parseOutageDatabaseJsonRows(sheet.rows, sheet.headers);
         hasLiveSyncedRef.current = true;
         setRecords(parsed.records);
@@ -127,11 +148,10 @@ export default function App() {
           setSyncMessage('');
         }
       } catch {
-        setSyncState('error');
+        setSyncState(hasLiveSyncedRef.current ? 'live' : 'error');
         setSyncCountdown(2);
         await loadFallbackSnapshotIfEmpty();
       } finally {
-        clearTimeout(timeout);
         setIsLoading(false);
         isFetchingRef.current = false;
       }
@@ -149,6 +169,7 @@ export default function App() {
     if (!autoSyncEnabled || dataSource !== 'LIVE_SHEET') return;
 
     const ticker = setInterval(() => {
+      if (isFetchingRef.current) return;
       setSyncCountdown((prev) => {
         if (prev <= 1) {
           syncLiveGoogleSheet(true);
@@ -185,7 +206,7 @@ export default function App() {
     reader.readAsText(file);
   };
 
-  // Build Dates of Every Month: Col Y (DATE REFERENCE) for date of the month, grouped by Col Z (DOWNTIME MONTH)
+  // Build Dates of Every Month: Col Y (DATE REFERENCE) for date of the month, Col Z (DOWNTIME MONTH) for month totals
   const datesByMonthGroups = useMemo(() => {
     const dateMap = new Map<
       string,
@@ -200,26 +221,40 @@ export default function App() {
       }
     >();
 
+    // Also track authoritative Col Z (DOWNTIME MONTH) totals per Month-Year
+    const colZGroupTotals = new Map<string, { total: number; running: number }>();
+    let allValidTotal = 0;
+    let allValidRunning = 0;
+
     for (const r of records) {
       if (r.status !== 'RUNNING' && r.status !== 'COMPLETED') continue;
-      const tf = getRecordTimeframe(r, dateBasis);
-      if (!tf.dateKey || !tf.dateLabel) continue;
+      allValidTotal++;
+      if (r.status === 'RUNNING') allValidRunning++;
 
+      const tf = getRecordTimeframe(r, dateBasis);
+
+      // 1. Track Col Z (Month) + Year totals for month-level filtering
+      if (tf.month && tf.year) {
+        const zKey = `${tf.month} ${tf.year}`;
+        const zEntry = colZGroupTotals.get(zKey) || { total: 0, running: 0 };
+        zEntry.total++;
+        if (r.status === 'RUNNING') zEntry.running++;
+        colZGroupTotals.set(zKey, zEntry);
+      }
+
+      // 2. Track Col Y (Date of the Month) under its exact calendar month
+      if (!tf.dateKey || !tf.dateLabel) continue;
       const parts = tf.dateKey.split('-');
       const yr = parts[0] || tf.year;
       const dateMoIdx = Math.max(0, Math.min(11, parseInt(parts[1] || '1', 10) - 1));
-      const colZIdx = MONTHS_ORDERED.indexOf(
-        (r.downtimeMonth || tf.month) as (typeof MONTHS_ORDERED)[number]
-      );
-      const moIdx = colZIdx >= 0 ? colZIdx : dateMoIdx;
-      const moName = MONTHS_ORDERED[moIdx];
+      const moName = MONTHS_ORDERED[dateMoIdx];
 
       const existing = dateMap.get(tf.dateKey) || {
         dateKey: tf.dateKey,
         dateLabel: tf.dateLabel,
         month: moName,
         year: yr,
-        monthIdx: moIdx,
+        monthIdx: dateMoIdx,
         total: 0,
         running: 0,
       };
@@ -249,17 +284,16 @@ export default function App() {
       const mm = String(d.monthIdx + 1).padStart(2, '0');
       const groupKey = `${d.month} ${d.year}`;
       const sortKey = `${d.year}-${mm}`;
+      const zStats = colZGroupTotals.get(groupKey);
       const g = groupsMap.get(groupKey) || {
         groupKey,
         month: d.month,
         year: d.year,
         sortKey,
-        total: 0,
-        running: 0,
+        total: zStats ? zStats.total : 0,
+        running: zStats ? zStats.running : 0,
         dates: [],
       };
-      g.total += d.total;
-      g.running += d.running;
       g.dates.push(d);
       groupsMap.set(groupKey, g);
     }
@@ -269,6 +303,8 @@ export default function App() {
     );
 
     return {
+      allValidTotal,
+      allValidRunning,
       allDatesSorted,
       groups,
     };
@@ -452,6 +488,7 @@ export default function App() {
       'Col V - MONTH COMPLETED': r.monthCompleted,
       'Col X - YEAR COMPLETED': r.yearCompleted,
       'Col Y - DATE REFERENCE': r.dateReference,
+      'Col Z - DOWNTIME MONTH': r.downtimeMonth,
       'TYPE SLA TARGET': `${r.slaTargetHours} HOURS`,
       'TYPE SLA EVALUATION':
         r.slaCompliance === 'WITHIN_SLA'
@@ -561,7 +598,11 @@ export default function App() {
                 className="bg-[#071018] border border-cyan-500/40 text-xs font-mono font-medium text-cyan-300 rounded-md px-3 py-1.5 focus:outline-none focus:border-cyan-400 min-w-[290px]"
               >
                 <option value="ALL">
-                  Full Database (2025–2026 · {records.length.toLocaleString()} Records)
+                  Full Database (2025–2026 · {datesByMonthGroups.allValidTotal.toLocaleString()} Tickets
+                  {datesByMonthGroups.allValidRunning > 0
+                    ? ` · ${datesByMonthGroups.allValidRunning} RUN`
+                    : ''}
+                  )
                 </option>
                 {datesByMonthGroups.groups.map((grp) => (
                   <optgroup

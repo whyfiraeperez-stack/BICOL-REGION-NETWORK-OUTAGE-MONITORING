@@ -217,11 +217,11 @@ export const RfoHotspotsPanel: React.FC<RfoHotspotsPanelProps> = ({
         </section>
       </div>
 
-      {/* 2. COMPLETE COLUMN GUIDE & POPULATED RECORD COUNTS (Columns A through X) */}
+      {/* 2. COMPLETE COLUMN GUIDE & POPULATED RECORD COUNTS (Columns A through Z) */}
       <section className="border border-[#1a2c3b] bg-[#0b1620] rounded-lg p-5">
         <div className="pb-3 mb-4 border-b border-[#182937]">
           <span className="text-xs text-[#7f97aa]">
-            Spreadsheet Column Guide (Col A through Col X) · Header Excluded
+            Spreadsheet Column Guide (Col A through Col Z) · Header Excluded
           </span>
           <h3 className="text-base font-display font-bold text-white">
             Database Tab Column Specification & Populated Record Counts
