@@ -18,6 +18,7 @@ interface CachedLiveResponse {
 
 let cachedLiveFull: CachedLiveResponse | null = null;
 let hasSyncedLiveUpstream = false;
+let hasAttemptedColdUpstream = false;
 let inFlightPromise: Promise<CachedLiveResponse | null> | null = null;
 let inFlightStartedAt = 0;
 
@@ -88,22 +89,48 @@ function encodePayloadToCache(payload: Record<string, unknown>): CachedLiveRespo
   };
 }
 
-const LIVE_DISK_CACHE_PATH = '/tmp/bicol_live_sheet_cache.json';
+const LIVE_DISK_CACHE_TMP_PATH = '/tmp/bicol_live_sheet_cache.json';
+const LIVE_DISK_CACHE_PUBLIC_PATH = path.join(
+  ROOT_DIR,
+  'public/assets/aistudio/bicol_live_sheet_cache.json'
+);
+const LIVE_DISK_CACHE_DIST_PATH = path.join(
+  ROOT_DIR,
+  'dist/assets/aistudio/bicol_live_sheet_cache.json'
+);
 
 function prewarmFromLatestAttachedCsv(): void {
-  // 1. First check if we have a recent live Google Sheet payload persisted on disk
-  try {
-    if (fs.existsSync(LIVE_DISK_CACHE_PATH)) {
-      const rawJson = fs.readFileSync(LIVE_DISK_CACHE_PATH, 'utf-8');
+  // 1. Check persisted live Google Sheet JSON caches (workspace public/dist + /tmp) and pick the newest
+  const cacheCandidates = [
+    LIVE_DISK_CACHE_TMP_PATH,
+    LIVE_DISK_CACHE_PUBLIC_PATH,
+    LIVE_DISK_CACHE_DIST_PATH,
+  ];
+  let newestPayload: Record<string, unknown> | null = null;
+  let newestTime = 0;
+
+  for (const candidatePath of cacheCandidates) {
+    try {
+      if (!fs.existsSync(candidatePath)) continue;
+      const rawJson = fs.readFileSync(candidatePath, 'utf-8');
       const parsed = JSON.parse(rawJson) as Record<string, unknown>;
       if (parsed && typeof parsed === 'object' && parsed.sheets) {
-        cachedLiveFull = encodePayloadToCache(parsed);
-        cachedLiveFull.fetchedAt = 0;
-        return;
+        const ts =
+          typeof parsed.syncedAt === 'string' ? Date.parse(parsed.syncedAt) || 1 : 1;
+        if (ts >= newestTime) {
+          newestTime = ts;
+          newestPayload = parsed;
+        }
       }
+    } catch {
+      // Try next cache candidate
     }
-  } catch {
-    // Fall through to attached CSV snapshot
+  }
+
+  if (newestPayload) {
+    cachedLiveFull = encodePayloadToCache(newestPayload);
+    cachedLiveFull.fetchedAt = 0;
+    return;
   }
 
   // 2. Fall back to latest attached Bicol spreadsheet CSV (eda3cc67)
@@ -153,8 +180,8 @@ function prewarmFromLatestAttachedCsv(): void {
 
 async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
   const now = Date.now();
-  // Upstream Google Sheets worker takes 10-16s for 6,364 rows; guard up to 26s
-  if (inFlightPromise && now - inFlightStartedAt < 26_000) {
+  // Guard concurrent upstream calls up to 20s
+  if (inFlightPromise && now - inFlightStartedAt < 20_000) {
     return inFlightPromise;
   }
 
@@ -162,7 +189,7 @@ async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
   inFlightStartedAt = requestId;
   const currentPromise = (async (): Promise<CachedLiveResponse | null> => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 25_000);
+    const timeout = setTimeout(() => controller.abort(), 18_000);
     try {
       const upstreamUrl = `${LIVE_WORKER_BASE}?tab=DATABASE`;
       const upstream = await fetch(upstreamUrl, {
@@ -186,10 +213,18 @@ async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
       cachedLiveFull = encoded;
       hasSyncedLiveUpstream = true;
 
-      // Persist latest live sheet snapshot to disk asynchronously
+      // Persist latest live sheet snapshot to /tmp and workspace public/dist assets asynchronously
       fs.promises
-        .writeFile(LIVE_DISK_CACHE_PATH, encoded.jsonBuffer)
+        .writeFile(LIVE_DISK_CACHE_TMP_PATH, encoded.jsonBuffer)
         .catch(() => undefined);
+      fs.promises
+        .writeFile(LIVE_DISK_CACHE_PUBLIC_PATH, encoded.jsonBuffer)
+        .catch(() => undefined);
+      if (fs.existsSync(path.dirname(LIVE_DISK_CACHE_DIST_PATH))) {
+        fs.promises
+          .writeFile(LIVE_DISK_CACHE_DIST_PATH, encoded.jsonBuffer)
+          .catch(() => undefined);
+      }
 
       return encoded;
     } catch (err) {
@@ -255,10 +290,16 @@ async function startServer() {
     const force = req.query.force === '1';
     const now = Date.now();
 
-    // If the container just started and hasn't completed its first live upstream pull yet,
-    // await the live upstream fetch so cold-start tabs immediately receive live Google Sheet data
-    if (!hasSyncedLiveUpstream) {
-      const firstLive = await fetchUpstreamDatabase();
+    // On first cold-start request before upstream finishes, wait up to 6.5s for live upstream,
+    // then immediately serve cachedLiveFull (prewarmed from bicol_live_sheet_cache.json) so clients never abort
+    if (!hasSyncedLiveUpstream && !hasAttemptedColdUpstream) {
+      hasAttemptedColdUpstream = true;
+      const firstLive = await Promise.race([
+        fetchUpstreamDatabase(),
+        new Promise<CachedLiveResponse | null>((resolve) =>
+          setTimeout(() => resolve(cachedLiveFull), 6_500)
+        ),
+      ]);
       if (firstLive) {
         sendCachedResponse(req, res, firstLive);
         return;

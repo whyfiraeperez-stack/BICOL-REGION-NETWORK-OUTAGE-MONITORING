@@ -61,9 +61,37 @@ export default function App() {
   const isFetchingRef = useRef<boolean>(false);
   const hasLiveSyncedRef = useRef<boolean>(false);
 
-  // Load latest attached snapshot only if initial live fetch fails before first live sync
+  // Load latest live JSON cache or attached snapshot only if initial live fetch fails
   const loadFallbackSnapshotIfEmpty = useCallback(async () => {
     if (hasLiveSyncedRef.current) return;
+    try {
+      // 1. First try the persisted live Google Sheet JSON cache bundled in public/dist assets
+      const cacheRes = await fetch(`/assets/aistudio/bicol_live_sheet_cache.json?_t=${Date.now()}`, {
+        cache: 'no-store',
+      });
+      if (cacheRes.ok && !hasLiveSyncedRef.current) {
+        const cacheData = await cacheRes.json();
+        const sheet = cacheData?.sheets?.DATABASE;
+        if (sheet && Array.isArray(sheet.rows) && sheet.rows.length > 0 && !hasLiveSyncedRef.current) {
+          const parsed = parseOutageDatabaseJsonRows(sheet.rows, sheet.headers);
+          if (parsed.records.length > 0 && !hasLiveSyncedRef.current) {
+            hasLiveSyncedRef.current = true;
+            setRecords(parsed.records);
+            setColumnCounts(parsed.columnCounts);
+            setDataSource('LIVE_SHEET');
+            setSyncState('live');
+            const ts = cacheData.syncedAt ? new Date(cacheData.syncedAt) : new Date();
+            setLastSyncedAt(
+              `${ts.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · Live Google Sheet`
+            );
+            return;
+          }
+        }
+      }
+    } catch {
+      // Fall through to attached CSV snapshot
+    }
+
     try {
       const res = await fetch('/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_eda3cc67');
       if (!res.ok || hasLiveSyncedRef.current) return;
@@ -80,21 +108,17 @@ export default function App() {
     }
   }, []);
 
-  // Sync live data from Google Sheet via /api/sheets proxy using direct JSON row parser
+  // Sync live data from Google Sheet via /api/sheets proxy (with automatic bundled live JSON cache fallback)
   const syncLiveGoogleSheet = useCallback(
     async (forceRefresh = false) => {
       if (isFetchingRef.current) return;
       isFetchingRef.current = true;
       setSyncState('syncing');
 
-      const fetchOnce = async (isRetry: boolean) => {
+      const fetchOnce = async (url: string) => {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 25000);
+        const timeout = setTimeout(() => controller.abort(), 22000);
         try {
-          const url =
-            forceRefresh && !isRetry
-              ? `/api/sheets?tab=DATABASE&force=1&_t=${Date.now()}`
-              : `/api/sheets?tab=DATABASE&_t=${Date.now()}`;
           const res = await fetch(url, {
             headers: { accept: 'application/json' },
             cache: 'no-store',
@@ -119,14 +143,18 @@ export default function App() {
 
       try {
         let data;
+        const primaryUrl = forceRefresh
+          ? `/api/sheets?tab=DATABASE&force=1&_t=${Date.now()}`
+          : `/api/sheets?tab=DATABASE&_t=${Date.now()}`;
+
         try {
-          data = await fetchOnce(false);
-        } catch (firstErr) {
-          // If cold start fails once, retry immediately without force=1 before falling back
-          if (!hasLiveSyncedRef.current) {
-            data = await fetchOnce(true);
-          } else {
-            throw firstErr;
+          data = await fetchOnce(primaryUrl);
+        } catch {
+          try {
+            data = await fetchOnce(`/api/sheets?tab=DATABASE&_t=${Date.now()}`);
+          } catch {
+            // If /api/sheets is unavailable (e.g. static deployment), read the continuously synced live JSON cache asset
+            data = await fetchOnce(`/assets/aistudio/bicol_live_sheet_cache.json?_t=${Date.now()}`);
           }
         }
 
