@@ -1,0 +1,14 @@
+name = "bicol-region-network-outage-monitoring"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["global_fetch_strictly_public"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[[services]]
+binding = "REGIONAL_NETWORK_WORKER"
+service = "regional-network-monitoring"

@@ -130,6 +130,11 @@ export default function App() {
             throw new Error(`HTTP ${res.status}`);
           }
 
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (contentType.includes('text/html')) {
+            throw new Error('Static HTML fallback returned instead of JSON');
+          }
+
           const data = await res.json();
           const sheet = data?.sheets?.DATABASE;
           if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length === 0) {
