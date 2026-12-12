@@ -1,15 +1,12 @@
 /**
  * Cloudflare Worker entrypoint for Bicol Network Monitoring
- * Handles /api/sheets live Google Sheet syncing on Cloudflare Workers (bicol-region-network-outage-monitoring.almasorupdate.workers.dev)
- * and delegates static SPA assets to env.ASSETS.
+ * Zero-copy C++ stream proxy for /api/sheets (both view=dashboard 592B real-time heartbeat and full DATABASE stream).
+ * Never buffers the 6.6MB DATABASE payload into V8 strings (avoiding Cloudflare 10ms CPU limit)
+ * and never falls back to static build-time snapshots.
  */
 
 const LIVE_UPSTREAM_BASE =
   'https://regional-network-monitoring.almasorupdate.workers.dev/api/sheets';
-
-let isolateCachedBody = null;
-let isolateFetchedAt = 0;
-let isolateInFlight = null;
 
 function pemToArrayBuffer(pem) {
   const b64 = pem
@@ -123,25 +120,38 @@ async function fetchDirectGoogleSheetIfConfigured(env, tab) {
     rows.push(obj);
   }
 
-  return JSON.stringify({
-    syncedAt: new Date().toISOString(),
-    sheets: {
-      [tab]: {
-        headers: rawHeaders,
-        rows,
+  return new Response(
+    JSON.stringify({
+      syncedAt: new Date().toISOString(),
+      sheets: {
+        [tab]: {
+          headers: rawHeaders,
+          rows,
+        },
       },
-    },
-  });
+    }),
+    {
+      status: 200,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    }
+  );
 }
 
-async function pullUpstreamLiveJson(env, tab, view) {
+function isValidJsonResponse(res) {
+  if (!res || !res.ok) return false;
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  return ct.includes('application/json') && !ct.includes('text/html');
+}
+
+async function fetchLiveUpstreamResponseOnce(env, tab, view) {
   const upstreamUrl = new URL(LIVE_UPSTREAM_BASE);
   upstreamUrl.searchParams.set('tab', tab);
   if (view) {
     upstreamUrl.searchParams.set('view', view);
   }
+  upstreamUrl.searchParams.set('_t', String(Date.now()));
 
-  // 1. Primary on Cloudflare Workers: Direct Service Binding to regional-network-monitoring
+  // 1. Primary on Cloudflare Workers: Direct Service Binding to regional-network-monitoring (zero network overhead)
   if (
     env &&
     env.REGIONAL_NETWORK_WORKER &&
@@ -157,67 +167,58 @@ async function pullUpstreamLiveJson(env, tab, view) {
         },
       });
       const boundRes = await env.REGIONAL_NETWORK_WORKER.fetch(boundReq);
-      if (boundRes && boundRes.ok) {
-        const text = await boundRes.text();
-        if (text && text.trim().startsWith('{')) {
-          return text;
-        }
+      if (isValidJsonResponse(boundRes)) {
+        return boundRes;
       }
     } catch {
-      // Fall through to direct Google Sheets or public fetch
+      // Fall through to public fetch
     }
   }
 
-  // 2. Secondary: Direct Google Sheets API v4 if credentials are provided on this Worker
+  // 2. Secondary: Global fetch (with global_fetch_strictly_public compatibility flag)
   try {
-    const directBody = await fetchDirectGoogleSheetIfConfigured(env, tab);
-    if (directBody) return directBody;
+    const upstreamRes = await fetch(upstreamUrl.toString(), {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+        'cache-control': 'no-cache',
+        pragma: 'no-cache',
+        'user-agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      cf: {
+        cacheTtl: 0,
+        cacheEverything: false,
+      },
+    });
+    if (isValidJsonResponse(upstreamRes)) {
+      return upstreamRes;
+    }
   } catch {
-    // Fall through to public fetch
+    // Fall through to direct Google Sheets if configured
   }
 
-  // 3. Tertiary: Global fetch (with global_fetch_strictly_public compatibility flag)
-  const upstreamRes = await fetch(upstreamUrl.toString(), {
-    method: 'GET',
-    headers: {
-      accept: 'application/json',
-      'cache-control': 'no-cache',
-      pragma: 'no-cache',
-      'user-agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    },
-    cf: {
-      cacheTtl: 0,
-      cacheEverything: false,
-    },
-  });
-
-  if (!upstreamRes.ok) {
-    throw new Error(`Upstream returned HTTP ${upstreamRes.status}`);
+  // 3. Tertiary: Direct Google Sheets API v4 if credentials are provided on this Worker
+  if (!view) {
+    try {
+      const directRes = await fetchDirectGoogleSheetIfConfigured(env, tab);
+      if (isValidJsonResponse(directRes)) {
+        return directRes;
+      }
+    } catch {
+      // Ignore
+    }
   }
 
-  const text = await upstreamRes.text();
-  if (!text || !text.trim().startsWith('{')) {
-    throw new Error('Invalid JSON from upstream worker');
-  }
-  return text;
+  return null;
 }
 
-async function refreshIsolateCache(env, tab) {
-  if (isolateInFlight) return isolateInFlight;
-  isolateInFlight = (async () => {
-    try {
-      const freshBody = await pullUpstreamLiveJson(env, tab, null);
-      if (freshBody) {
-        isolateCachedBody = freshBody;
-        isolateFetchedAt = Date.now();
-      }
-      return freshBody;
-    } finally {
-      isolateInFlight = null;
-    }
-  })();
-  return isolateInFlight;
+async function fetchLiveUpstreamWithRetry(env, tab, view) {
+  const firstTry = await fetchLiveUpstreamResponseOnce(env, tab, view);
+  if (firstTry) return firstTry;
+
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  return fetchLiveUpstreamResponseOnce(env, tab, view);
 }
 
 export default {
@@ -237,108 +238,124 @@ export default {
       }
 
       const tab = url.searchParams.get('tab') || 'DATABASE';
-      const view = url.searchParams.get('view');
+      const view = url.searchParams.get('view') || '';
+      const edgeCache = typeof caches !== 'undefined' && caches.default ? caches.default : null;
+
+      // C++ Edge Cache keys (0 V8 heap memory, shared across all isolates in the Cloudflare POP)
+      const shortCacheUrl = new URL('/__internal_edge_cache__/short', url.origin);
+      shortCacheUrl.searchParams.set('tab', tab);
+      shortCacheUrl.searchParams.set('view', view);
+      const shortCacheReq = new Request(shortCacheUrl.toString(), { method: 'GET' });
+
+      const lastGoodCacheUrl = new URL('/__internal_edge_cache__/last-good', url.origin);
+      lastGoodCacheUrl.searchParams.set('tab', tab);
+      lastGoodCacheUrl.searchParams.set('view', view);
+      const lastGoodCacheReq = new Request(lastGoodCacheUrl.toString(), { method: 'GET' });
+
       const force = url.searchParams.get('force') === '1';
 
-      // Fast path for view=dashboard or custom views
-      if (view) {
+      // Deduplicate sub-second bursts via 1s C++ Edge Cache when not explicitly forced
+      if (!force && edgeCache) {
         try {
-          const body = await pullUpstreamLiveJson(env, tab, view);
-          return new Response(body, {
-            status: 200,
-            headers: {
-              'content-type': 'application/json; charset=utf-8',
-              'access-control-allow-origin': '*',
-              'cache-control': 'no-store, no-cache, must-revalidate',
-              'x-bicol-network-worker': 'handled',
-            },
-          });
-        } catch (err) {
-          return new Response(
-            JSON.stringify({ error: err instanceof Error ? err.message : 'Upstream error' }),
-            {
-              status: 502,
+          const shortHit = await edgeCache.match(shortCacheReq);
+          if (shortHit) {
+            return new Response(shortHit.body, {
+              status: 200,
               headers: {
                 'content-type': 'application/json; charset=utf-8',
                 'access-control-allow-origin': '*',
-                'cache-control': 'no-store',
+                'cache-control': 'no-store, no-cache, must-revalidate',
+                'x-bicol-network-worker': 'handled-edge-1s',
               },
-            }
-          );
+            });
+          }
+        } catch {
+          // Continue to live fetch
         }
       }
 
-      const now = Date.now();
-      const cacheAgeMs = now - isolateFetchedAt;
+      const liveRes = await fetchLiveUpstreamWithRetry(env, tab, view);
+      if (liveRes && liveRes.body) {
+        // Tee stream in C++ to populate 1s burst cache and last-good backup cache without reading into V8
+        if (edgeCache && ctx && typeof ctx.waitUntil === 'function') {
+          try {
+            const cloneForShort = liveRes.clone();
+            const cloneForLastGood = liveRes.clone();
+            ctx.waitUntil(
+              Promise.all([
+                edgeCache
+                  .put(
+                    shortCacheReq,
+                    new Response(cloneForShort.body, {
+                      status: 200,
+                      headers: {
+                        'content-type': 'application/json; charset=utf-8',
+                        'cache-control': 'public, max-age=1',
+                      },
+                    })
+                  )
+                  .catch(() => undefined),
+                edgeCache
+                  .put(
+                    lastGoodCacheReq,
+                    new Response(cloneForLastGood.body, {
+                      status: 200,
+                      headers: {
+                        'content-type': 'application/json; charset=utf-8',
+                        'cache-control': 'public, max-age=86400',
+                      },
+                    })
+                  )
+                  .catch(() => undefined),
+              ])
+            );
+          } catch {
+            // Ignore stream clone errors
+          }
+        }
 
-      // If isolate cache is warm (< 3.5s old) and not forced, return immediately; if > 3.5s, trigger background refresh
-      if (isolateCachedBody && !force && cacheAgeMs < 3_500) {
-        return new Response(isolateCachedBody, {
+        return new Response(liveRes.body, {
           status: 200,
           headers: {
             'content-type': 'application/json; charset=utf-8',
             'access-control-allow-origin': '*',
             'cache-control': 'no-store, no-cache, must-revalidate',
-            'x-bicol-network-worker': 'handled-cache',
+            'x-bicol-network-worker': 'handled-live-stream',
           },
         });
       }
 
-      try {
-        const freshBody = await refreshIsolateCache(env, tab);
-        if (freshBody) {
-          return new Response(freshBody, {
-            status: 200,
-            headers: {
-              'content-type': 'application/json; charset=utf-8',
-              'access-control-allow-origin': '*',
-              'cache-control': 'no-store, no-cache, must-revalidate',
-              'x-bicol-network-worker': 'handled-live',
-            },
-          });
-        }
-      } catch {
-        if (isolateCachedBody) {
-          if (ctx && typeof ctx.waitUntil === 'function') {
-            ctx.waitUntil(refreshIsolateCache(env, tab).catch(() => undefined));
+      // If upstream had a momentary network blip, serve the most recent live response from C++ Edge Cache
+      if (edgeCache) {
+        try {
+          const lastGoodHit = await edgeCache.match(lastGoodCacheReq);
+          if (lastGoodHit) {
+            return new Response(lastGoodHit.body, {
+              status: 200,
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'access-control-allow-origin': '*',
+                'cache-control': 'no-store, no-cache, must-revalidate',
+                'x-bicol-network-worker': 'handled-last-good-edge',
+              },
+            });
           }
-          return new Response(isolateCachedBody, {
-            status: 200,
-            headers: {
-              'content-type': 'application/json; charset=utf-8',
-              'access-control-allow-origin': '*',
-              'cache-control': 'no-store, no-cache, must-revalidate',
-              'x-bicol-network-worker': 'handled-stale',
-            },
-          });
+        } catch {
+          // Ignore edge cache error
         }
       }
 
-      // Final fallback inside Worker: serve bundled bicol_live_sheet_cache.json from static ASSETS
-      if (env && env.ASSETS && typeof env.ASSETS.fetch === 'function') {
-        const fallbackUrl = new URL('/assets/aistudio/bicol_live_sheet_cache.json', request.url);
-        const assetRes = await env.ASSETS.fetch(new Request(fallbackUrl.toString()));
-        if (assetRes && assetRes.ok) {
-          return new Response(assetRes.body, {
-            status: 200,
-            headers: {
-              'content-type': 'application/json; charset=utf-8',
-              'access-control-allow-origin': '*',
-              'cache-control': 'no-store, no-cache, must-revalidate',
-              'x-bicol-network-worker': 'handled-asset-fallback',
-            },
-          });
+      return new Response(
+        JSON.stringify({ error: 'Temporary upstream timeout; retrying live Google Sheet...' }),
+        {
+          status: 503,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'access-control-allow-origin': '*',
+            'cache-control': 'no-store',
+          },
         }
-      }
-
-      return new Response(JSON.stringify({ error: 'Unable to reach live Google Sheet worker' }), {
-        status: 502,
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          'access-control-allow-origin': '*',
-          'cache-control': 'no-store',
-        },
-      });
+      );
     }
 
     if (env && env.ASSETS && typeof env.ASSETS.fetch === 'function') {

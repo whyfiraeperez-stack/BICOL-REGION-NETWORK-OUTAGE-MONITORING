@@ -245,10 +245,14 @@ async function fetchUpstreamDatabase(): Promise<CachedLiveResponse | null> {
   return currentPromise;
 }
 
+let cachedDashboardViewJson = '';
+let cachedDashboardViewAt = 0;
+let lastDashboardViewFingerprint = '';
+
 function startSequentialLiveSyncLoop(): void {
   const runIteration = async () => {
     await fetchUpstreamDatabase();
-    setTimeout(runIteration, 3_000);
+    setTimeout(runIteration, 2_000);
   };
   runIteration();
 }
@@ -285,10 +289,64 @@ async function startServer() {
   // Start non-overlapping background polling loop against live Google Sheet worker
   startSequentialLiveSyncLoop();
 
-  // Proxy endpoint for real-time Google Sheets sync (DATABASE tab)
+  // Proxy endpoint for real-time Google Sheets sync (DATABASE tab & lightweight 592B view=dashboard heartbeat)
   app.get('/api/sheets', async (req, res) => {
+    const view = typeof req.query.view === 'string' ? req.query.view : '';
     const force = req.query.force === '1';
     const now = Date.now();
+
+    if (view === 'dashboard') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+      if (!force && cachedDashboardViewJson && now - cachedDashboardViewAt < 900) {
+        res.status(200).send(cachedDashboardViewJson);
+        return;
+      }
+
+      try {
+        const dashRes = await fetch(`${LIVE_WORKER_BASE}?tab=DATABASE&view=dashboard&_t=${now}`, {
+          headers: {
+            accept: 'application/json',
+            'cache-control': 'no-cache',
+            pragma: 'no-cache',
+          },
+        });
+        if (dashRes.ok) {
+          const text = await dashRes.text();
+          cachedDashboardViewJson = text;
+          cachedDashboardViewAt = Date.now();
+
+          try {
+            const parsed = JSON.parse(text);
+            const fp = JSON.stringify({
+              rows: parsed?.sheets?.DATABASE?.rows || [],
+              dc: parsed?.dashboardCounts || {},
+              cc: parsed?.columnCounts || {},
+            });
+            if (lastDashboardViewFingerprint && fp !== lastDashboardViewFingerprint) {
+              // Sheet changed! Trigger immediate full database refresh
+              fetchUpstreamDatabase();
+            }
+            lastDashboardViewFingerprint = fp;
+          } catch {
+            // Ignore fingerprint parse issue
+          }
+
+          res.status(200).send(text);
+          return;
+        }
+      } catch {
+        if (cachedDashboardViewJson) {
+          res.status(200).send(cachedDashboardViewJson);
+          return;
+        }
+      }
+
+      res.status(503).json({ error: 'Unable to fetch dashboard view' });
+      return;
+    }
 
     // On first cold-start request before upstream finishes, wait up to 6.5s for live upstream,
     // then immediately serve cachedLiveFull (prewarmed from bicol_live_sheet_cache.json) so clients never abort
@@ -308,7 +366,18 @@ async function startServer() {
 
     if (cachedLiveFull) {
       const ageMs = now - cachedLiveFull.fetchedAt;
-      if (force || ageMs > 3_500) {
+      if (force && ageMs > 1_200) {
+        const refreshed = await Promise.race([
+          fetchUpstreamDatabase(),
+          new Promise<CachedLiveResponse | null>((resolve) =>
+            setTimeout(() => resolve(cachedLiveFull), 6_000)
+          ),
+        ]);
+        if (refreshed) {
+          sendCachedResponse(req, res, refreshed);
+          return;
+        }
+      } else if (ageMs > 2_000) {
         fetchUpstreamDatabase();
       }
       sendCachedResponse(req, res, cachedLiveFull);

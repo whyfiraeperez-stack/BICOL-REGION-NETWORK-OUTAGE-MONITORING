@@ -29,13 +29,10 @@ import { TicketInspectorModal } from './components/TicketInspectorModal';
 type ActiveSection = 'OVERVIEW' | 'FAULT_SUMMARY' | 'PROVINCE_MATRIX' | 'SLA_AND_RFO';
 type DataSourceMode = 'LIVE_SHEET' | 'CUSTOM_CSV';
 
-const FAST_SYNC_INTERVAL_SEC = 5;
-
 export default function App() {
   const [activeSection, setActiveSection] = useState<ActiveSection>('OVERVIEW');
   const [dataSource, setDataSource] = useState<DataSourceMode>('LIVE_SHEET');
   const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(true);
-  const [syncCountdown, setSyncCountdown] = useState<number>(FAST_SYNC_INTERVAL_SEC);
 
   // Synchronized Date-by-Month Filter State
   const [dateBasis] = useState<DateFilterBasis>('effective');
@@ -59,161 +56,245 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const isFetchingRef = useRef<boolean>(false);
+  const isCheckingHeartbeatRef = useRef<boolean>(false);
   const hasLiveSyncedRef = useRef<boolean>(false);
+  const lastFullSyncAtRef = useRef<number>(0);
+  const lastSyncedEpochRef = useRef<number>(0);
+  const lastDashFingerprintRef = useRef<string>('');
+  const currentRunningTicketIdsRef = useRef<string>('');
 
-  // Load latest live JSON cache or attached snapshot only if initial live fetch fails
-  const loadFallbackSnapshotIfEmpty = useCallback(async () => {
-    if (hasLiveSyncedRef.current) return;
-    try {
-      // 1. First try the persisted live Google Sheet JSON cache bundled in public/dist assets
-      const cacheRes = await fetch(`/assets/aistudio/bicol_live_sheet_cache.json?_t=${Date.now()}`, {
-        cache: 'no-store',
-      });
-      if (cacheRes.ok && !hasLiveSyncedRef.current) {
-        const cacheData = await cacheRes.json();
-        const sheet = cacheData?.sheets?.DATABASE;
-        if (sheet && Array.isArray(sheet.rows) && sheet.rows.length > 0 && !hasLiveSyncedRef.current) {
-          const parsed = parseOutageDatabaseJsonRows(sheet.rows, sheet.headers);
-          if (parsed.records.length > 0 && !hasLiveSyncedRef.current) {
-            hasLiveSyncedRef.current = true;
-            setRecords(parsed.records);
-            setColumnCounts(parsed.columnCounts);
-            setDataSource('LIVE_SHEET');
-            setSyncState('live');
-            const ts = cacheData.syncedAt ? new Date(cacheData.syncedAt) : new Date();
-            setLastSyncedAt(
-              `${ts.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · Live Google Sheet`
-            );
-            return;
-          }
+  // Full live database sync from /api/sheets?tab=DATABASE (never falls back to static build-time snapshots)
+  const syncLiveGoogleSheet = useCallback(async (forceRefresh = false) => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+    setSyncState('syncing');
+
+    const fetchOnce = async (url: string) => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 22000);
+      try {
+        const res = await fetch(url, {
+          headers: { accept: 'application/json' },
+          cache: 'no-store',
+          credentials: 'include',
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
         }
+
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('text/html')) {
+          throw new Error('Static HTML fallback returned instead of JSON');
+        }
+
+        const data = await res.json();
+        const sheet = data?.sheets?.DATABASE;
+        if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length === 0) {
+          throw new Error('Empty DATABASE response');
+        }
+        return data;
+      } finally {
+        clearTimeout(timeout);
       }
-    } catch {
-      // Fall through to attached CSV snapshot
-    }
+    };
 
     try {
-      const res = await fetch('/assets/aistudio/REGIONAL_OUTAGE_DATABASE_-_BICOL_eda3cc67');
-      if (!res.ok || hasLiveSyncedRef.current) return;
-      const csvText = await res.text();
-      if (hasLiveSyncedRef.current) return;
-      const parsed = parseOutageDatabaseCsv(csvText);
-      if (parsed.records.length > 0 && !hasLiveSyncedRef.current) {
-        setRecords((prev) => (prev.length === 0 ? parsed.records : prev));
-        setColumnCounts((prev) => (prev.length === 0 ? parsed.columnCounts : prev));
-        setLastSyncedAt('Latest Bicol Spreadsheet Snapshot');
+      let data;
+      const primaryUrl = forceRefresh
+        ? `/api/sheets?tab=DATABASE&force=1&_t=${Date.now()}`
+        : `/api/sheets?tab=DATABASE&_t=${Date.now()}`;
+
+      try {
+        data = await fetchOnce(primaryUrl);
+      } catch {
+        await new Promise((r) => setTimeout(r, 250));
+        data = await fetchOnce(`/api/sheets?tab=DATABASE&force=1&_t=${Date.now()}`);
       }
+
+      const incomingEpoch = data.syncedAt ? Date.parse(data.syncedAt) || Date.now() : Date.now();
+      // Never allow an older cached payload to overwrite a newer live sync
+      if (hasLiveSyncedRef.current && incomingEpoch < lastSyncedEpochRef.current - 5_000) {
+        return;
+      }
+
+      const sheet = data.sheets.DATABASE;
+      const parsed = parseOutageDatabaseJsonRows(sheet.rows, sheet.headers);
+      const runningIds = parsed.records
+        .filter((r) => r.status === 'RUNNING')
+        .map((r) => r.ticket.trim().toUpperCase())
+        .sort()
+        .join('|');
+
+      currentRunningTicketIdsRef.current = runningIds;
+      lastSyncedEpochRef.current = Math.max(lastSyncedEpochRef.current, incomingEpoch);
+      lastFullSyncAtRef.current = Date.now();
+      hasLiveSyncedRef.current = true;
+
+      setRecords(parsed.records);
+      setColumnCounts(parsed.columnCounts);
+      setDataSource('LIVE_SHEET');
+      setSyncState('live');
+      const ts = data.syncedAt ? new Date(data.syncedAt) : new Date();
+      setLastSyncedAt(
+        `${ts.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · Live Google Sheet`
+      );
+      setSyncMessage('');
     } catch {
-      // Ignore fallback error; next 5s tick will retry live sheet
+      setSyncState(hasLiveSyncedRef.current ? 'live' : 'error');
+    } finally {
+      setIsLoading(false);
+      isFetchingRef.current = false;
     }
   }, []);
 
-  // Sync live data from Google Sheet via /api/sheets proxy (with automatic bundled live JSON cache fallback)
-  const syncLiveGoogleSheet = useCallback(
-    async (forceRefresh = false) => {
-      if (isFetchingRef.current) return;
-      isFetchingRef.current = true;
-      setSyncState('syncing');
-
-      const fetchOnce = async (url: string) => {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 22000);
-        try {
-          const res = await fetch(url, {
-            headers: { accept: 'application/json' },
-            cache: 'no-store',
-            credentials: 'include',
-            signal: controller.signal,
-          });
-
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status}`);
-          }
-
-          const contentType = (res.headers.get('content-type') || '').toLowerCase();
-          if (contentType.includes('text/html')) {
-            throw new Error('Static HTML fallback returned instead of JSON');
-          }
-
-          const data = await res.json();
-          const sheet = data?.sheets?.DATABASE;
-          if (!sheet || !Array.isArray(sheet.rows) || sheet.rows.length === 0) {
-            throw new Error('Empty DATABASE response');
-          }
-          return data;
-        } finally {
-          clearTimeout(timeout);
-        }
-      };
+  // Zero-delay real-time heartbeat: checks 592-byte /api/sheets?tab=DATABASE&view=dashboard continuously
+  // and immediately pulls the full database the instant any ticket status, running list, or column count changes
+  const checkRealtimeSheetChanges = useCallback(
+    async (forceCheck = false) => {
+      if (dataSource !== 'LIVE_SHEET') return;
+      if (!hasLiveSyncedRef.current) {
+        await syncLiveGoogleSheet(forceCheck);
+        return;
+      }
+      if (isFetchingRef.current || isCheckingHeartbeatRef.current) return;
+      isCheckingHeartbeatRef.current = true;
 
       try {
-        let data;
-        const primaryUrl = forceRefresh
-          ? `/api/sheets?tab=DATABASE&force=1&_t=${Date.now()}`
-          : `/api/sheets?tab=DATABASE&_t=${Date.now()}`;
+        const url = forceCheck
+          ? `/api/sheets?tab=DATABASE&view=dashboard&force=1&_t=${Date.now()}`
+          : `/api/sheets?tab=DATABASE&view=dashboard&_t=${Date.now()}`;
+        const res = await fetch(url, {
+          headers: { accept: 'application/json' },
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
 
-        try {
-          data = await fetchOnce(primaryUrl);
-        } catch {
-          try {
-            data = await fetchOnce(`/api/sheets?tab=DATABASE&_t=${Date.now()}`);
-          } catch {
-            // If /api/sheets is unavailable (e.g. static deployment), read the continuously synced live JSON cache asset
-            data = await fetchOnce(`/assets/aistudio/bicol_live_sheet_cache.json?_t=${Date.now()}`);
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html')) return;
+
+        const dashData = await res.json();
+        const dashRows = Array.isArray(dashData?.sheets?.DATABASE?.rows)
+          ? dashData.sheets.DATABASE.rows
+          : null;
+        if (!dashRows) return;
+
+        // If view=dashboard returned the full rows (e.g. fallback), parse directly
+        if (dashRows.length > 500 && dashData?.sheets?.DATABASE?.headers) {
+          const parsed = parseOutageDatabaseJsonRows(
+            dashRows,
+            dashData.sheets.DATABASE.headers
+          );
+          currentRunningTicketIdsRef.current = parsed.records
+            .filter((r) => r.status === 'RUNNING')
+            .map((r) => r.ticket.trim().toUpperCase())
+            .sort()
+            .join('|');
+          lastFullSyncAtRef.current = Date.now();
+          setRecords(parsed.records);
+          setColumnCounts(parsed.columnCounts);
+        } else {
+          const liveRunningIds = dashRows
+            .filter(
+              (r: Record<string, string>) =>
+                String(r?.STATUS || '').trim().toUpperCase() === 'RUNNING'
+            )
+            .map((r: Record<string, string>) =>
+              String(r?.['TICKET NUMBER'] || r?.TICKET || '')
+                .trim()
+                .toUpperCase()
+            )
+            .filter(Boolean)
+            .sort()
+            .join('|');
+
+          const fp = JSON.stringify({
+            rows: dashRows,
+            dc: dashData?.dashboardCounts || {},
+            cc: dashData?.columnCounts || {},
+          });
+
+          const runningMismatch =
+            liveRunningIds !== currentRunningTicketIdsRef.current;
+          const fingerprintChanged =
+            lastDashFingerprintRef.current !== '' &&
+            fp !== lastDashFingerprintRef.current;
+          const periodicFullRefreshDue =
+            Date.now() - lastFullSyncAtRef.current > 15_000;
+
+          lastDashFingerprintRef.current = fp;
+
+          if (runningMismatch || fingerprintChanged || periodicFullRefreshDue) {
+            isCheckingHeartbeatRef.current = false;
+            await syncLiveGoogleSheet(true);
+            return;
           }
         }
 
-        const sheet = data.sheets.DATABASE;
-        const parsed = parseOutageDatabaseJsonRows(sheet.rows, sheet.headers);
-        hasLiveSyncedRef.current = true;
-        setRecords(parsed.records);
-        setColumnCounts(parsed.columnCounts);
-        setDataSource('LIVE_SHEET');
-        setSyncState('live');
-        setSyncCountdown(FAST_SYNC_INTERVAL_SEC);
-        const ts = data.syncedAt ? new Date(data.syncedAt) : new Date();
-        setLastSyncedAt(
-          `${ts.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · Live Google Sheet`
-        );
-        if (data.warning) {
-          setSyncMessage(`Using cached sheet snapshot: ${data.warning}`);
-        } else {
-          setSyncMessage('');
+        if (dashData?.syncedAt) {
+          const ts = new Date(dashData.syncedAt);
+          setLastSyncedAt(
+            `${ts.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · Live Google Sheet`
+          );
+          setSyncState('live');
         }
       } catch {
-        setSyncState(hasLiveSyncedRef.current ? 'live' : 'error');
-        setSyncCountdown(2);
-        await loadFallbackSnapshotIfEmpty();
+        // Keep current live state and retry on next real-time tick
       } finally {
-        setIsLoading(false);
-        isFetchingRef.current = false;
+        isCheckingHeartbeatRef.current = false;
       }
     },
-    [loadFallbackSnapshotIfEmpty]
+    [dataSource, syncLiveGoogleSheet]
   );
 
-  // Initial boot: Fetch Live Google Sheet immediately
+  // Initial boot: Unregister any stale service workers and fetch Live Google Sheet immediately
   useEffect(() => {
-    syncLiveGoogleSheet(false);
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => regs.forEach((r) => r.unregister()))
+        .catch(() => undefined);
+    }
+    syncLiveGoogleSheet(true);
   }, [syncLiveGoogleSheet]);
 
-  // Fast 5-second real-time auto-sync loop & countdown ticker
+  // Continuous zero-delay real-time sync loop (no 5-second countdown delay)
   useEffect(() => {
     if (!autoSyncEnabled || dataSource !== 'LIVE_SHEET') return;
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
 
-    const ticker = setInterval(() => {
-      if (isFetchingRef.current) return;
-      setSyncCountdown((prev) => {
-        if (prev <= 1) {
-          syncLiveGoogleSheet(true);
-          return FAST_SYNC_INTERVAL_SEC;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    const loop = async () => {
+      if (cancelled) return;
+      await checkRealtimeSheetChanges(false);
+      if (!cancelled) {
+        timerId = setTimeout(loop, 800);
+      }
+    };
 
-    return () => clearInterval(ticker);
-  }, [autoSyncEnabled, dataSource, syncLiveGoogleSheet]);
+    timerId = setTimeout(loop, 800);
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
+  }, [autoSyncEnabled, dataSource, checkRealtimeSheetChanges]);
+
+  // Instant real-time sync when user switches back to the dashboard window or tab
+  useEffect(() => {
+    if (!autoSyncEnabled || dataSource !== 'LIVE_SHEET') return;
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        checkRealtimeSheetChanges(true);
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [autoSyncEnabled, dataSource, checkRealtimeSheetChanges]);
 
   const handleCustomCsvUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -354,8 +435,11 @@ export default function App() {
     return 'ALL';
   }, [selectedDate, selectedMonth, selectedYear]);
 
-  // Single Date-of-Every-Month Dropdown Handler
+  // Single Date-of-Every-Month Dropdown Handler (triggers immediate real-time sync check on change)
   const handleDateDropdownChange = (val: string) => {
+    if (autoSyncEnabled && dataSource === 'LIVE_SHEET') {
+      checkRealtimeSheetChanges(true);
+    }
     if (val === 'ALL') {
       setSelectedDate('ALL');
       setSelectedMonth('ALL');
@@ -379,11 +463,17 @@ export default function App() {
 
   // Matrix row click handler (allows clicking a Month row in the Province Matrix)
   const handleSelectMonthFromMatrix = (newMonth: string) => {
+    if (autoSyncEnabled && dataSource === 'LIVE_SHEET') {
+      checkRealtimeSheetChanges(true);
+    }
     setSelectedMonth(newMonth);
     setSelectedDate('ALL');
   };
 
   const handleResetTimeframe = () => {
+    if (autoSyncEnabled && dataSource === 'LIVE_SHEET') {
+      checkRealtimeSheetChanges(true);
+    }
     setSelectedYear('ALL');
     setSelectedMonth('ALL');
     setSelectedDate('ALL');
@@ -553,7 +643,10 @@ export default function App() {
         <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#8da2b5]">
           <button
             type="button"
-            onClick={() => setActiveSection('OVERVIEW')}
+            onClick={() => {
+              setActiveSection('OVERVIEW');
+              if (autoSyncEnabled && dataSource === 'LIVE_SHEET') checkRealtimeSheetChanges(true);
+            }}
             className={`transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 ${
               activeSection === 'OVERVIEW'
                 ? 'text-white border-cyan-400'
@@ -564,7 +657,10 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveSection('FAULT_SUMMARY')}
+            onClick={() => {
+              setActiveSection('FAULT_SUMMARY');
+              if (autoSyncEnabled && dataSource === 'LIVE_SHEET') checkRealtimeSheetChanges(true);
+            }}
             className={`transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 ${
               activeSection === 'FAULT_SUMMARY'
                 ? 'text-white border-cyan-400'
@@ -575,7 +671,10 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveSection('PROVINCE_MATRIX')}
+            onClick={() => {
+              setActiveSection('PROVINCE_MATRIX');
+              if (autoSyncEnabled && dataSource === 'LIVE_SHEET') checkRealtimeSheetChanges(true);
+            }}
             className={`transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 ${
               activeSection === 'PROVINCE_MATRIX'
                 ? 'text-white border-cyan-400'
@@ -586,7 +685,10 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveSection('SLA_AND_RFO')}
+            onClick={() => {
+              setActiveSection('SLA_AND_RFO');
+              if (autoSyncEnabled && dataSource === 'LIVE_SHEET') checkRealtimeSheetChanges(true);
+            }}
             className={`transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 ${
               activeSection === 'SLA_AND_RFO'
                 ? 'text-white border-cyan-400'
@@ -714,7 +816,7 @@ export default function App() {
                 )}
               </div>
 
-              {/* Fast 5s Auto-Sync Toggle */}
+              {/* Zero-Delay Real-Time Live Sync Toggle */}
               <button
                 type="button"
                 onClick={() => {
@@ -725,14 +827,21 @@ export default function App() {
                     syncLiveGoogleSheet(true);
                   }
                 }}
-                className={`px-2.5 py-1.5 text-xs font-mono font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                   autoSyncEnabled && dataSource === 'LIVE_SHEET'
                     ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40'
                     : 'bg-[#0e1c29] text-[#8da2b5] border-[#1c2e3e] hover:text-white'
                 }`}
               >
-                AUTO-SYNC {FAST_SYNC_INTERVAL_SEC}s:{' '}
-                {autoSyncEnabled && dataSource === 'LIVE_SHEET' ? `ON (${syncCountdown}s)` : 'OFF'}
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    autoSyncEnabled && dataSource === 'LIVE_SHEET'
+                      ? 'bg-emerald-400 animate-pulse'
+                      : 'bg-[#5c7285]'
+                  }`}
+                />
+                REAL-TIME SYNC:{' '}
+                {autoSyncEnabled && dataSource === 'LIVE_SHEET' ? 'LIVE' : 'PAUSED'}
               </button>
 
               {/* Manual Sync Now Button */}
@@ -890,7 +999,12 @@ export default function App() {
             <FaultSummaryReport
               faultSummary={faultSummary}
               scopeMode={faultScopeMode}
-              onScopeModeChange={setFaultScopeMode}
+              onScopeModeChange={(mode) => {
+                setFaultScopeMode(mode);
+                if (autoSyncEnabled && dataSource === 'LIVE_SHEET') {
+                  checkRealtimeSheetChanges(true);
+                }
+              }}
               activeTimeframeText={activeTimeframeText}
               onSelectTicket={setSelectedTicket}
             />
@@ -927,7 +1041,12 @@ export default function App() {
           <FaultSummaryReport
             faultSummary={faultSummary}
             scopeMode={faultScopeMode}
-            onScopeModeChange={setFaultScopeMode}
+            onScopeModeChange={(mode) => {
+              setFaultScopeMode(mode);
+              if (autoSyncEnabled && dataSource === 'LIVE_SHEET') {
+                checkRealtimeSheetChanges(true);
+              }
+            }}
             activeTimeframeText={activeTimeframeText}
             onSelectTicket={setSelectedTicket}
           />
@@ -966,7 +1085,7 @@ export default function App() {
       <footer className="border-t border-[#162634] bg-[#071018] px-6 py-4 text-xs text-[#6c8497]">
         <div className="max-w-[1600px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
           <span>
-            Bicol Network Monitoring · Real-Time Google Sheets Sync ({FAST_SYNC_INTERVAL_SEC}s Interval)
+            Bicol Network Monitoring · Real-Time Google Sheets Sync (Zero-Delay Live Stream)
           </span>
           <span className="font-mono tabular-nums">
             SLA Thresholds: BB ≤ 8h · OLT ≤ 12h · LCP ≤ 24h · NAP ≤ 24h
